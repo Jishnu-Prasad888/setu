@@ -1,0 +1,10 @@
+[package]
+name = "bridge-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "setu"
+path = "src/main.rs"
+
+[dependencies]

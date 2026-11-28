@@ -1,0 +1,6 @@
+[package]
+name = "bridge-transport"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bridge-protocol",
+    "crates/bridge-transport",
+    "crates/bridge-capture",
+    "crates/bridge-encoder",
+    "crates/bridge-cli",
+    "crates/compositor-api",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+
+[workspace.dependencies]
+thiserror = "2"
