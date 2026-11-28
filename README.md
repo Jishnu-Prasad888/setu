@@ -8,22 +8,19 @@ The Linux desktop's own display settings handle Extend, Mirror, placement, resol
 
 ## Use it
 
-**On the computer**, run:
-
 ```sh
-setu
+setu start     # add the tablet as a second screen and stream it
+setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the same)
 ```
 
-The first time, COSMIC asks which screen to share; Setu remembers the choice. Then it waits for the tablet.
+`setu start` walks you through it:
+1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your laptop screen at 1920×1200. Use `--side left` for the other side.
+2. It asks you to pick **Virtual-1** in COSMIC's screen-share window. The choice is remembered, and picking a different screen asks again.
+3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The app finds the computer and connects by itself, with no address to type.
 
-**On the tablet:**
-1. Connect it to the computer with a USB cable.
-2. Turn on **USB tethering**. The app's *Open tethering settings* button goes there.
-3. Open Setu. It finds the computer and shows its screen by itself.
+`setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
 
-You never type an address: the computer announces itself on the USB link. Unplugging, replugging or restarting `setu` reconnects automatically. *Disconnect* (tap the picture) pauses it until you tap *Connect*.
-
-For now the tablet **mirrors** your screen. Extending onto it as a separate monitor works with the experimental virtual output (`scripts/setu-vkms.sh`, root required), which is kept out of the default flow until it can be set up without manual steps.
+To mirror instead of extend, run `setu` with no command and pick your laptop screen.
 
 ## Status
 
@@ -33,7 +30,7 @@ For now the tablet **mirrors** your screen. Extending onto it as a separate moni
 | Screen capture (ScreenCast portal → PipeWire) | Working; screen choice remembered |
 | H.264 encode (VA-API / NVENC / openh264, picked at runtime) | Working; 1080p60 at ~3.5 ms encode |
 | Android decode (MediaCodec → SurfaceView) | Working; 30-min 1080p60 soak with 0 drops ([results](tests/performance/results/)) |
-| Extend via virtual output (vkms) | Experimental, manual; see [S1](docs/spikes/S1-vkms-cosmic.md) |
+| Extend via virtual output (vkms) | `setu start` / `setu stop` on COSMIC; see [S1](docs/spikes/S1-vkms-cosmic.md) |
 | Pairing / authentication | Not yet: listens on the USB link only ([SECURITY](docs/SECURITY.md)) |
 
 Known issues and deferred work: [docs/FOLLOWUPS.md](docs/FOLLOWUPS.md).

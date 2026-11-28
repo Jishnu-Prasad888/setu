@@ -1,9 +1,13 @@
 //! `setu` — Milestone 1 host CLI.
 
+mod cosmic;
 mod dev_client;
 mod doctor;
 mod host;
+#[cfg(feature = "gstreamer")]
+mod start;
 mod tether;
+mod vout;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -16,8 +20,8 @@ use std::path::PathBuf;
     version,
     about = "Linux → Android display bridge",
     long_about = "Linux → Android display bridge.\n\n\
-        Run `setu` with no arguments to share your screen with the tablet: connect the USB cable, \
-        turn on USB tethering on the tablet and open the Setu app; it connects by itself.",
+        `setu start` adds the tablet as a second screen and streams it; `setu stop` (or Ctrl+C) \
+        removes it again. `setu` alone mirrors a screen you pick.",
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
@@ -30,6 +34,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Add the tablet as a second screen and stream it (Ctrl+C or `setu stop` to end).
+    #[cfg(feature = "gstreamer")]
+    Start(start::StartArgs),
+    /// Stop `setu start` and remove the tablet screen; the laptop screen goes back to 0,0.
+    Stop,
     /// Report detected session, compositor, encoders, network and virtual-output state.
     Doctor,
     /// Share the screen with the tablet (the default when no command is given).
@@ -53,7 +62,7 @@ pub enum SourceKind {
     Portal,
 }
 
-#[derive(clap::Args, Debug)]
+#[derive(clap::Args, Debug, Clone)]
 pub struct StreamArgs {
     /// Listen on this exact address instead of finding the USB-tethering link
     /// automatically (e.g. a Wi-Fi IP). 0.0.0.0 is refused unless --allow-any-interface.
@@ -72,9 +81,9 @@ pub struct StreamArgs {
     /// H.264 Annex-B file for `--source file`.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Output size, WIDTHxHEIGHT.
-    #[arg(long, default_value = "1920x1080", value_parser = parse_size)]
-    size: (u32, u32),
+    /// Stream size, WIDTHxHEIGHT [default: 1920x1080; `start`: 1920x1200, the tablet's 16:10].
+    #[arg(long, value_parser = parse_size)]
+    size: Option<(u32, u32)>,
     #[arg(long, default_value_t = 60)]
     fps: u32,
     /// Target bitrate (live encoders only).
@@ -92,6 +101,12 @@ pub struct StreamArgs {
     /// `--source portal`: ignore the remembered monitor and show the picker again.
     #[arg(long)]
     choose_again: bool,
+}
+
+impl StreamArgs {
+    pub fn size(&self) -> (u32, u32) {
+        self.size.unwrap_or((1920, 1080))
+    }
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -118,6 +133,9 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd.unwrap_or(Cmd::Stream(cli.stream)) {
         Cmd::Doctor => doctor::run(),
+        #[cfg(feature = "gstreamer")]
+        Cmd::Start(a) => start::run(a).await,
+        Cmd::Stop => start_stop(),
         Cmd::DevClient { connect, seconds } => dev_client::run(connect, seconds).await,
         Cmd::Stream(mut args) => {
             args.source.get_or_insert(if cfg!(feature = "gstreamer") {
@@ -130,7 +148,7 @@ async fn main() -> Result<()> {
                 // The portal session must outlive every pipeline built on it.
                 let cap = bridge_capture::portal::open_monitor(!args.choose_again).await?;
                 if let Some((pw, ph)) = cap.size {
-                    let (w, h) = args.size;
+                    let (w, h) = args.size();
                     if u64::from(w) * ph as u64 != u64::from(h) * pw as u64 {
                         tracing::warn!(
                             "captured monitor is {pw}x{ph} but the stream is {w}x{h}; the picture will be \
@@ -143,8 +161,8 @@ async fn main() -> Result<()> {
                         fd: cap.fd(),
                         node: cap.node_id,
                     },
-                    args.size.0,
-                    args.size.1,
+                    args.size().0,
+                    args.size().1,
                     args.fps,
                     args.bitrate_kbps,
                     &args.encoder,
@@ -160,7 +178,7 @@ async fn main() -> Result<()> {
 }
 
 fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>> {
-    let (w, h) = args.size;
+    let (w, h) = args.size();
     match args.source.unwrap_or(SourceKind::File) {
         SourceKind::File => {
             let path = args
@@ -191,4 +209,45 @@ fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>
             anyhow::bail!("this build has no live sources; rebuild with `--features gstreamer`")
         }
     }
+}
+
+/// `setu stop`: end a running `setu start`, then remove the tablet screen
+/// here (this terminal can show the password prompt).
+fn start_stop() -> Result<()> {
+    if let Some(pid) = running_start_pid() {
+        println!("Stopping setu (pid {pid})…");
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        for _ in 0..50 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    if vout::device_exists() {
+        println!("Removing the tablet screen…");
+    }
+    vout::tear_down()?;
+    println!("Done: the tablet screen is gone and your laptop screen is back at 0,0.");
+    Ok(())
+}
+
+pub fn pid_file() -> PathBuf {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+    dir.join("setu-start.pid")
+}
+
+fn running_start_pid() -> Option<u32> {
+    let pid: u32 = std::fs::read_to_string(pid_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
+    let is_setu =
+        argv.first().is_some_and(|a| a.ends_with(b"setu")) && argv.iter().any(|a| *a == b"start");
+    is_setu.then_some(pid)
 }
