@@ -58,8 +58,12 @@ class MediaCodecDecoder(
         Log.i(TAG, "decoder ${c.name} started ${width}x$height")
     }
 
-    /** Called from the network thread for every video AU. */
-    fun feed(data: ByteArray, ptsUs: Long, isKeyframe: Boolean) {
+    /**
+     * Called from the network thread for every video AU. [preroll] AUs were
+     * buffered before the codec existed and bypass the pending cap (the codec
+     * may not have announced its input buffers yet).
+     */
+    fun feed(data: ByteArray, ptsUs: Long, isKeyframe: Boolean, preroll: Boolean = false) {
         var needKey = false
         synchronized(lock) {
             if (released) return
@@ -68,7 +72,7 @@ class MediaCodecDecoder(
                 return
             }
             waitingForKey = false
-            if (pending.size >= MAX_PENDING) {
+            if (!preroll && pending.size >= MAX_PENDING) {
                 stats.dropped += pending.size + 1L
                 pending.clear()
                 if (!isKeyframe) {

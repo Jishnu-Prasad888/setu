@@ -13,6 +13,9 @@
 
 Use TCP over Wi-Fi LAN for M1. `adb reverse tcp:7878 tcp:7878` is acceptable as a **development-only** wired stand-in (needs developer mode); it is never a product requirement.
 
-## Results
+## Results (2026-11-28, Samsung SM-X610, Android API 36)
 
-TBD.
+- **USB tethering is available** on this tablet. Host interface `enx422d22c0cf28`, host 10.71.55.73/24, tablet 10.71.55.72. The host listens on the tethering address; no adb or Wi-Fi involved.
+- RTT (100 pings at 50 ms intervals): min 0.35 / avg 1.38 / max 2.26 ms.
+- M1 stream over it: 1080p60 at 3.5 Mb/s VBR (test pattern), 60 fps received, capture→rx p50 10.6 ms (includes encode, ~3.5 ms).
+- Not yet measured: iperf3 throughput, and whether tethering must be re-enabled after every replug.

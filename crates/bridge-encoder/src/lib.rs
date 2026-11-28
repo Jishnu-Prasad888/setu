@@ -15,6 +15,7 @@ pub mod annexb;
 pub mod file;
 #[cfg(feature = "gstreamer")]
 pub mod gst;
+pub mod sps;
 
 use std::sync::Arc;
 use thiserror::Error;

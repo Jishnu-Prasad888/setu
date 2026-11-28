@@ -69,6 +69,11 @@ class ClientSession(private val display: DisplayInfo) {
     @Volatile private var surface: Surface? = null
     @Volatile private var decoder: MediaCodecDecoder? = null
     private val decoderLock = Any()
+
+    /** AUs from the latest keyframe on, received before the decoder exists (guarded by decoderLock). */
+    private val preroll = ArrayList<Preroll>()
+
+    private class Preroll(val data: ByteArray, val ptsUs: Long, val key: Boolean)
     private val seq = AtomicLong(0)
     private val clock = ClockSync()
     private var job: Job? = null
@@ -182,8 +187,7 @@ class ClientSession(private val display: DisplayInfo) {
                 Channel.VIDEO -> {
                     val latency = clock.offsetUs()?.let { off -> (nowUs() + off - f.header.captureTsUs) / 1000.0 }
                     stats.recordReceive(f.payload.size, latency)
-                    val d = decoder
-                    if (d != null) d.feed(f.payload, f.header.captureTsUs, f.header.isKeyframe) else stats.dropped++
+                    feedOrPreroll(f.payload, f.header.captureTsUs, f.header.isKeyframe)
                 }
                 Channel.CONTROL -> handleControl(ControlMessage.parseFrom(f.payload), target)
                 Channel.TELEMETRY, Channel.INPUT -> Unit // not used by the host in M1
@@ -207,6 +211,30 @@ class ClientSession(private val display: DisplayInfo) {
         }
     }
 
+    /**
+     * The host starts sending as soon as the handshake ends, which is usually
+     * before the SurfaceView is ready. Keep everything from the newest IDR
+     * onwards (bounded) so the decoder can start without waiting for a
+     * keyframe round trip.
+     */
+    private fun feedOrPreroll(data: ByteArray, ptsUs: Long, key: Boolean) {
+        val d = synchronized(decoderLock) {
+            decoder ?: run {
+                if (key) {
+                    stats.dropped += preroll.size.toLong()
+                    preroll.clear()
+                }
+                if ((key || preroll.isNotEmpty()) && preroll.size < PREROLL_MAX) {
+                    preroll.add(Preroll(data, ptsUs, key))
+                } else {
+                    stats.dropped++
+                }
+                null
+            }
+        }
+        d?.feed(data, ptsUs, key)
+    }
+
     private fun maybeStartDecoder() {
         synchronized(decoderLock) {
             if (decoder != null) return
@@ -216,7 +244,13 @@ class ClientSession(private val display: DisplayInfo) {
             try {
                 d.start()
                 decoder = d
-                requestKeyframe()
+                if (preroll.isEmpty()) {
+                    requestKeyframe()
+                } else {
+                    preroll.forEach { d.feed(it.data, it.ptsUs, it.key, preroll = true) }
+                    Log.i(TAG, "decoder started with ${preroll.size} pre-rolled AUs")
+                    preroll.clear()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "decoder start failed", e)
                 d.release()
@@ -229,6 +263,7 @@ class ClientSession(private val display: DisplayInfo) {
         synchronized(decoderLock) {
             decoder?.release()
             decoder = null
+            preroll.clear()
         }
     }
 
@@ -261,6 +296,7 @@ class ClientSession(private val display: DisplayInfo) {
 
     companion object {
         private const val TAG = "SetuSession"
+        private const val PREROLL_MAX = 60 // one GOP at 60 fps
         fun nowUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000
     }
 }

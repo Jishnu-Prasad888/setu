@@ -115,8 +115,15 @@ async fn run_session(
     {
         let (queue, metrics, key) = (queue.clone(), metrics.clone(), key.clone());
         let video_seq = AtomicU32::new(0);
-        source.start(Arc::new(move |au: EncodedAu| {
+        source.start(Arc::new(move |mut au: EncodedAu| {
             metrics.on_au(&au);
+            // Declare "no reordering" so decoders output immediately
+            // (Exynos held ~4 frames without it; see bridge_encoder::sps).
+            if au.keyframe
+                && let Some(patched) = bridge_encoder::sps::ensure_no_reorder(&au.data)
+            {
+                au.data = patched;
+            }
             let fl = if au.keyframe {
                 flags::KEYFRAME | flags::CONFIG
             } else {
