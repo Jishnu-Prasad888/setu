@@ -20,7 +20,26 @@ Receivers reject a bad magic, an unknown version, an unknown channel, reserved f
 
 ## Channels
 
-- **Control.** Protobuf messages (defined in M1): `Hello`, `ClientCapabilities`, `VideoConfig`, `KeyframeRequest`, `BitrateUpdate`, `Ping`/`Pong` (clock-offset estimation), `ClientStats`, `SessionStop`.
+- **Control.** One `setu.v1.ControlMessage` (protobuf, `proto/setu/v1/control.proto`) per frame.
+
+## M1 session flow
+
+The host listens and the client connects. Pairing and authentication are not in v1.
+
+```
+client → host  Hello{proto_version=1, role=CLIENT}
+client → host  ClientCapabilities{decoders, display size/refresh/dpi}
+host → client  Hello{role=HOST}
+host → client  VideoConfig{codec, w, h, fps, bitrate, encoder}
+host → client  Video AUs (first one is an IDR; KEYFRAME|CONFIG on IDRs)
+client → host  Ping{t0} every 250 ms        host → client  Pong{t0, t1=host clock}
+client → host  KeyframeRequest              (decoder start/error, or client-side drops)
+client → host  ClientStats every ~1 s
+either         SessionStop{reason}
+```
+
+- The handshake must finish within 5 s.
+- `capture_ts_us` on video is host CLOCK_MONOTONIC. The client estimates `offset = t1 − (t0 + t2)/2` from the lowest-RTT Pong in a sliding window. Then `capture→rx = client_now + offset − capture_ts_us`.
 - **Video.** One H.264 Annex-B access unit per frame. SPS/PPS are repeated on every IDR (flag `CONFIG`).
 - **Telemetry, Input.** Defined later (M1 stats; M6 input).
 

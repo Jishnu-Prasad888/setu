@@ -1,0 +1,436 @@
+//! Host side of one M1 session: handshake, video pump, control handling,
+//! metrics. Sessions are served one at a time (single client in M1).
+
+use crate::StreamArgs;
+use anyhow::{Context, Result, anyhow, bail};
+use bridge_encoder::{EncodedAu, VideoSource, monotonic_us};
+use bridge_protocol::control::control_message::Msg;
+use bridge_protocol::control::{
+    ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop, VideoConfig,
+};
+use bridge_protocol::{Channel, Frame, flags};
+use bridge_transport::tcp::{Listener, TcpReader, TcpWriter};
+use bridge_transport::{Offer, TransportError, VideoQueue};
+use std::io::Write;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+/// Q3 depth (docs/VIDEO_PIPELINE.md).
+const VIDEO_QUEUE_DEPTH: usize = 3;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result<()> {
+    let listener = Listener::bind(args.listen, args.allow_any_interface).await?;
+    info!(
+        "listening on {} — connect the Android app to this address",
+        listener.local_addr()?
+    );
+    let deadline = args
+        .duration_secs
+        .map(|s| Instant::now() + Duration::from_secs(s));
+    loop {
+        let until_deadline = async {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        let accepted = tokio::select! {
+            r = listener.accept() => r?,
+            _ = tokio::signal::ctrl_c() => { info!("interrupted"); return Ok(()); }
+            _ = until_deadline => { info!("duration reached"); return Ok(()); }
+        };
+        let (reader, writer, tinfo) = accepted;
+        info!(peer = %tinfo.peer, "client connected");
+        match run_session(&args, source.as_mut(), reader, writer, deadline).await {
+            Ok(End::Interrupted) => return Ok(()),
+            Ok(End::Deadline) => {
+                info!("duration reached");
+                return Ok(());
+            }
+            Ok(End::ClientLeft(why)) => info!("session ended: {why}"),
+            Err(e) => warn!("session failed: {e:#}"),
+        }
+        info!("waiting for the next client");
+    }
+}
+
+enum End {
+    ClientLeft(String),
+    Interrupted,
+    Deadline,
+}
+
+async fn run_session(
+    args: &StreamArgs,
+    source: &mut dyn VideoSource,
+    mut reader: TcpReader,
+    mut writer: TcpWriter,
+    deadline: Option<Instant>,
+) -> Result<End> {
+    // ---- handshake -------------------------------------------------------
+    let (hello, caps) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut reader))
+        .await
+        .map_err(|_| anyhow!("handshake timed out"))??;
+    info!(device = %hello.device_id, software = %hello.software, "client hello");
+    log_caps(&caps);
+
+    let si = source.info();
+    check_against_caps(&si, &caps);
+    let ctrl_seq = Arc::new(AtomicU32::new(0));
+    let ctrl = |msg: Msg| {
+        Frame::control(
+            ctrl_seq.fetch_add(1, Ordering::Relaxed),
+            monotonic_us(),
+            msg,
+        )
+    };
+    writer
+        .write_frame(&ctrl(Msg::Hello(Hello {
+            proto_version: 1,
+            role: Role::Host as i32,
+            device_id: hostname(),
+            software: format!("setu/{}", env!("CARGO_PKG_VERSION")),
+        })))
+        .await?;
+    writer
+        .write_frame(&ctrl(Msg::VideoConfig(VideoConfig {
+            codec: Codec::H264 as i32,
+            width: si.width,
+            height: si.height,
+            fps: si.fps,
+            bitrate_kbps: si.bitrate_kbps,
+            encoder: si.encoder.clone(),
+        })))
+        .await?;
+    info!(?si, "video config sent");
+
+    // ---- video pump ------------------------------------------------------
+    let queue = Arc::new(VideoQueue::new(VIDEO_QUEUE_DEPTH));
+    let metrics = Arc::new(Metrics::default());
+    let key = source.keyframe_handle();
+    {
+        let (queue, metrics, key) = (queue.clone(), metrics.clone(), key.clone());
+        let video_seq = AtomicU32::new(0);
+        source.start(Arc::new(move |au: EncodedAu| {
+            metrics.on_au(&au);
+            let fl = if au.keyframe {
+                flags::KEYFRAME | flags::CONFIG
+            } else {
+                0
+            };
+            let len = au.data.len();
+            let f = Frame::new(
+                Channel::Video,
+                fl,
+                video_seq.fetch_add(1, Ordering::Relaxed),
+                au.capture_ts_us,
+                au.data,
+            );
+            match queue.offer(f, au.keyframe) {
+                Offer::Queued => metrics
+                    .bytes_queued
+                    .fetch_add(len as u64, Ordering::Relaxed),
+                Offer::DroppedNeedKeyframe => {
+                    metrics.keyframes_forced.fetch_add(1, Ordering::Relaxed);
+                    key();
+                    0
+                }
+                Offer::DroppedWaitingForKey | Offer::Closed => 0,
+            };
+        }))?;
+    }
+
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(32);
+    let writer_task = {
+        let queue = queue.clone();
+        let metrics = metrics.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    c = ctrl_rx.recv() => match c {
+                        Some(f) => writer.write_frame(&f).await?,
+                        None => break,
+                    },
+                    v = queue.next() => match v {
+                        Some(f) => {
+                            writer.write_frame(&f).await?;
+                            metrics.frames_sent.fetch_add(1, Ordering::Relaxed);
+                            metrics.bytes_sent.fetch_add(f.payload.len() as u64, Ordering::Relaxed);
+                        }
+                        None => break,
+                    },
+                }
+            }
+            let _ = writer.shutdown().await;
+            Ok::<_, TransportError>(())
+        })
+    };
+
+    let client_stats: Arc<Mutex<Option<ClientStats>>> = Arc::default();
+    let reader_task = {
+        let ctrl_tx = ctrl_tx.clone();
+        let key = key.clone();
+        let client_stats = client_stats.clone();
+        let ctrl_seq = ctrl_seq.clone();
+        tokio::spawn(async move {
+            loop {
+                let f = reader.read_frame().await?;
+                if f.header.channel != Channel::Control {
+                    continue; // input/telemetry from the client are not used in M1
+                }
+                match f.decode_control()? {
+                    Msg::Ping(p) => {
+                        let pong = Frame::control(
+                            ctrl_seq.fetch_add(1, Ordering::Relaxed),
+                            monotonic_us(),
+                            Msg::Pong(Pong {
+                                t0_us: p.t0_us,
+                                t1_us: monotonic_us(),
+                            }),
+                        );
+                        // Drop the pong rather than block if the writer is backed up.
+                        let _ = ctrl_tx.try_send(pong);
+                    }
+                    Msg::KeyframeRequest(_) => key(),
+                    Msg::ClientStats(s) => *client_stats.lock().unwrap() = Some(s),
+                    Msg::SessionStop(s) => return Ok::<_, anyhow::Error>(s.reason),
+                    other => tracing::debug!(?other, "ignoring control message"),
+                }
+            }
+        })
+    };
+
+    // ---- supervise -------------------------------------------------------
+    let mut metrics_file = match &args.metrics {
+        Some(p) => Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .with_context(|| format!("open {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.tick().await;
+    let mut reader_task = reader_task;
+    let mut writer_task = writer_task;
+    let end = loop {
+        tokio::select! {
+            r = &mut reader_task => break match r {
+                Ok(Ok(reason)) => End::ClientLeft(format!("client stopped: {reason}")),
+                Ok(Err(e)) => End::ClientLeft(format!("{e:#}")),
+                Err(e) => End::ClientLeft(format!("reader panicked: {e}")),
+            },
+            r = &mut writer_task => break match r {
+                Ok(Ok(())) => End::ClientLeft("writer finished".into()),
+                Ok(Err(e)) => End::ClientLeft(format!("send failed: {e}")),
+                Err(e) => End::ClientLeft(format!("writer panicked: {e}")),
+            },
+            _ = tokio::signal::ctrl_c() => break End::Interrupted,
+            _ = tick.tick() => {
+                let line = metrics.report(&queue, client_stats.lock().unwrap().as_ref(), &source_info_json(&si));
+                info!(target: "setu::metrics", "{}", summary(&line));
+                if let Some(f) = metrics_file.as_mut() {
+                    writeln!(f, "{line}")?;
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    break End::Deadline;
+                }
+            }
+        }
+    };
+
+    // ---- teardown --------------------------------------------------------
+    source.stop();
+    if !matches!(end, End::ClientLeft(_)) {
+        let _ = ctrl_tx.try_send(ctrl(Msg::SessionStop(SessionStop {
+            reason: "host stopping".into(),
+        })));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    queue.close();
+    drop(ctrl_tx);
+    reader_task.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer_task).await;
+    Ok(end)
+}
+
+async fn read_handshake(r: &mut TcpReader) -> Result<(Hello, ClientCapabilities)> {
+    let mut hello = None;
+    loop {
+        let f = r.read_frame().await?;
+        if f.header.channel != Channel::Control {
+            bail!(
+                "expected control frames during handshake, got {:?}",
+                f.header.channel
+            );
+        }
+        match f.decode_control()? {
+            Msg::Hello(h) => {
+                if h.proto_version != 1 {
+                    bail!(
+                        "client speaks protocol v{}, host speaks v1",
+                        h.proto_version
+                    );
+                }
+                if h.role != Role::Client as i32 {
+                    bail!("peer did not identify as a client");
+                }
+                hello = Some(h);
+            }
+            Msg::ClientCapabilities(c) => {
+                return Ok((
+                    hello.ok_or_else(|| anyhow!("capabilities before hello"))?,
+                    c,
+                ));
+            }
+            other => bail!("unexpected message during handshake: {other:?}"),
+        }
+    }
+}
+
+fn log_caps(c: &ClientCapabilities) {
+    info!(
+        "client display {}x{} @ {:.2} Hz, {} dpi",
+        c.display_width,
+        c.display_height,
+        c.display_refresh_millihz as f64 / 1000.0,
+        c.density_dpi
+    );
+    for d in &c.decoders {
+        info!(
+            "  decoder {} hw={} low_latency={} max={}x{}",
+            d.name, d.hardware, d.low_latency, d.max_width, d.max_height
+        );
+    }
+}
+
+fn check_against_caps(si: &bridge_encoder::SourceInfo, c: &ClientCapabilities) {
+    if c.decoders.is_empty() {
+        warn!("client reported no H.264 decoders");
+        return;
+    }
+    let fits = c
+        .decoders
+        .iter()
+        .any(|d| si.width <= d.max_width && si.height <= d.max_height);
+    if !fits {
+        warn!(
+            "stream {}x{} exceeds every client decoder's maximum size",
+            si.width, si.height
+        );
+    }
+    if !c.decoders.iter().any(|d| d.hardware) {
+        warn!("client has no hardware H.264 decoder; expect high decode latency");
+    }
+}
+
+fn source_info_json(si: &bridge_encoder::SourceInfo) -> serde_json::Value {
+    serde_json::json!({ "encoder": si.encoder, "w": si.width, "h": si.height, "fps": si.fps })
+}
+
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "linux-host".into())
+}
+
+fn summary(v: &serde_json::Value) -> String {
+    let c = &v["client"];
+    format!(
+        "in {:.0} fps | sent {:.0} fps {:.1} Mb/s | q depth {}/{} dropped {} forced-IDR {} | enc p50 {} | client rx {} fps dec {} fps dec p50 {} ms capture→rx p50 {} ms dropped {}",
+        v["source_fps"].as_f64().unwrap_or(0.0),
+        v["sent_fps"].as_f64().unwrap_or(0.0),
+        v["sent_mbps"].as_f64().unwrap_or(0.0),
+        v["queue"]["depth"],
+        v["queue"]["max_depth_seen"],
+        v["queue"]["dropped"],
+        v["keyframes_forced"],
+        v["encode_ms_p50"]
+            .as_f64()
+            .map(|x| format!("{x:.1} ms"))
+            .unwrap_or_else(|| "n/a".into()),
+        fmt1(&c["receive_fps"]),
+        fmt1(&c["decode_fps"]),
+        fmt1(&c["decode_ms_p50"]),
+        fmt1(&c["capture_to_rx_ms_p50"]),
+        c["dropped"],
+    )
+}
+
+fn fmt1(v: &serde_json::Value) -> String {
+    v.as_f64()
+        .map(|x| format!("{x:.1}"))
+        .unwrap_or_else(|| "-".into())
+}
+
+#[derive(Default)]
+struct Metrics {
+    aus_in: AtomicU64,
+    frames_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+    bytes_queued: AtomicU64,
+    keyframes_forced: AtomicU64,
+    encode_us: Mutex<Vec<u64>>,
+    last: Mutex<Option<(Instant, u64, u64, u64)>>, // (t, aus_in, frames_sent, bytes_sent)
+}
+
+impl Metrics {
+    fn on_au(&self, au: &EncodedAu) {
+        self.aus_in.fetch_add(1, Ordering::Relaxed);
+        if let Some(us) = au.encode_latency_us {
+            let mut v = self.encode_us.lock().unwrap();
+            if v.len() < 4096 {
+                v.push(us);
+            }
+        }
+    }
+
+    fn report(
+        &self,
+        q: &VideoQueue,
+        client: Option<&ClientStats>,
+        source: &serde_json::Value,
+    ) -> serde_json::Value {
+        let now = Instant::now();
+        let (a, f, b) = (
+            self.aus_in.load(Ordering::Relaxed),
+            self.frames_sent.load(Ordering::Relaxed),
+            self.bytes_sent.load(Ordering::Relaxed),
+        );
+        let mut last = self.last.lock().unwrap();
+        let (t0, a0, f0, b0) = last.unwrap_or((now - Duration::from_secs(1), 0, 0, 0));
+        *last = Some((now, a, f, b));
+        let dt = (now - t0).as_secs_f64().max(1e-3);
+        let mut enc = std::mem::take(&mut *self.encode_us.lock().unwrap());
+        enc.sort_unstable();
+        let pct = |p: f64| {
+            enc.get(((enc.len().saturating_sub(1)) as f64 * p) as usize)
+                .map(|&u| u as f64 / 1000.0)
+        };
+        let qs = q.stats();
+        serde_json::json!({
+            "ts_us": monotonic_us(),
+            "source": source,
+            "source_fps": (a - a0) as f64 / dt,
+            "sent_fps": (f - f0) as f64 / dt,
+            "sent_mbps": (b - b0) as f64 * 8.0 / dt / 1e6,
+            "encode_ms_p50": pct(0.5),
+            "encode_ms_p95": pct(0.95),
+            "keyframes_forced": self.keyframes_forced.load(Ordering::Relaxed),
+            "queue": { "depth": qs.depth, "max_depth_seen": qs.max_depth_seen, "dropped": qs.dropped,
+                       "flushed_for_keyframe": qs.flushed_for_keyframe },
+            "client": client.map(|c| serde_json::json!({
+                "receive_fps": c.receive_fps, "decode_fps": c.decode_fps, "dropped": c.frames_dropped,
+                "decode_ms_p50": c.decode_latency_ms_p50, "decode_ms_p95": c.decode_latency_ms_p95,
+                "capture_to_rx_ms_p50": c.transport_latency_ms_p50, "bytes_received": c.bytes_received,
+            })),
+        })
+    }
+}

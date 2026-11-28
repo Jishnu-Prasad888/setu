@@ -20,6 +20,13 @@ x264 is not installed.
 
 **Not measured yet.** The GStreamer `latency(flags=element)` tracer produced no per-element records on 1.24.2 in this setup. M1's `bridge-encoder` measures it with pad probes on the encoder's sink and src pads, which also serve as the production metric.
 
+## CBR zero padding (found while building M1)
+
+`vaapih264enc rate-control=cbr` pads the byte stream with `trailing_zero_8bits` to hold the bitrate. In a 10 s 1080p60 clip, **8.9 MB of 13.9 MB (64%) was zero padding**, and the real payload was about 4 Mb/s. Over a link that would be wasted bandwidth and added latency.
+
+- The live encoder must use a non-padding mode (VBR/QVBR, or CBR without filler where the element allows it).
+- `bridge-encoder::annexb` strips trailing zeros when it splits access units, which is valid per Annex B.
+
 ## Conclusions for ADR 0006
 
 - Probe order: `vah264lpenc` (with a DMA-BUF / VAMemory input path) → `vaapih264enc` → `nvcudah264enc` → `openh264enc`.
