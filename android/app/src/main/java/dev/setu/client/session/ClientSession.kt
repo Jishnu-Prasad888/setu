@@ -63,6 +63,14 @@ class ClientSession(private val display: DisplayInfo) {
     private val _snapshot = MutableStateFlow<DecoderStats.Snapshot?>(null)
     val snapshot: StateFlow<DecoderStats.Snapshot?> = _snapshot
 
+    /** True once the current session has shown its first picture. */
+    private val _hasPicture = MutableStateFlow(false)
+    val hasPicture: StateFlow<Boolean> = _hasPicture
+
+    init {
+        stats.onFirstDecode = { _hasPicture.value = true }
+    }
+
     @Volatile private var socket: Socket? = null
     @Volatile private var writer: FrameWriter? = null
     @Volatile private var config: VideoConfig? = null
@@ -81,12 +89,18 @@ class ClientSession(private val display: DisplayInfo) {
     fun connect(host: String, port: Int) {
         disconnect("reconnect")
         val target = "$host:$port"
+        stats.reset()
+        _snapshot.value = null
+        _hasPicture.value = false
         _state.value = SessionState.Connecting(target)
         job = scope.launch {
             try {
                 val s = Socket()
                 s.tcpNoDelay = true
                 s.connect(InetSocketAddress(host, port), 3000)
+                // The host sends video, or at least a keepalive frame, every
+                // 100 ms plus pongs; 4 s of silence means the link is gone.
+                s.soTimeout = 4000
                 socket = s
                 val w = FrameWriter(BufferedOutputStream(s.getOutputStream(), 64 * 1024))
                 writer = w

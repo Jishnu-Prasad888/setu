@@ -29,16 +29,13 @@ pub fn run() -> Result<()> {
             "not built (cargo build --features gstreamer)"
         },
     );
-    println!(
-        "Network interfaces (listen on one of these; USB tethering usually appears as usb0/enx*):"
-    );
+    println!("Network interfaces:");
     for (name, addr) in interfaces() {
-        let hint =
-            if name.starts_with("usb") || name.starts_with("enx") || name.starts_with("rndis") {
-                "  ← likely USB tethering"
-            } else {
-                ""
-            };
+        let hint = if crate::tether::is_usb_tether(&name) {
+            "  ← USB tethering (setu uses this automatically)"
+        } else {
+            ""
+        };
         println!("  {name:<16} {addr}{hint}");
     }
     Ok(())

@@ -1,7 +1,10 @@
 package dev.setu.client.ui
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -9,25 +12,37 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,8 +54,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -49,26 +67,29 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import dev.setu.client.session.ClientSession
+import dev.setu.client.session.DiscoveredHost
 import dev.setu.client.session.DisplayInfo
 import dev.setu.client.session.SessionState
+import dev.setu.client.session.SetuController
+import dev.setu.client.video.DecoderStats
 import dev.setu.client.video.MediaCodecDecoder
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
-    private lateinit var session: ClientSession
+    private lateinit var controller: SetuController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        session = ClientSession(displayInfo())
+        controller = SetuController(ClientSession(displayInfo()))
         val prefs = getSharedPreferences("setu", Context.MODE_PRIVATE)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = setuColors) {
                 Surface(Modifier.fillMaxSize(), color = Color.Black) {
                     App(
-                        session = session,
+                        controller = controller,
                         initialHost = prefs.getString("host", "") ?: "",
                         initialPort = prefs.getInt("port", 7878),
-                        onConnect = { h, p -> prefs.edit().putString("host", h).putInt("port", p).apply() },
+                        rememberManual = { h, p -> prefs.edit().putString("host", h).putInt("port", p).apply() },
                         setImmersive = ::applyImmersive,
                         displayInfo = ::displayInfo,
                     )
@@ -77,9 +98,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        controller.start()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.stop()
+    }
+
     override fun onDestroy() {
         super.onDestroy()
-        if (isFinishing) session.close()
+        if (isFinishing) controller.close()
     }
 
     private fun applyImmersive(on: Boolean) {
@@ -103,102 +134,251 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Screen { CONNECT, STREAM, DIAGNOSTICS }
+private val Accent = Color(0xFF7DD3C0)
+private val setuColors = darkColorScheme(
+    primary = Accent,
+    onPrimary = Color(0xFF00201A),
+    secondaryContainer = Color(0xFF1F2B29),
+    onSecondaryContainer = Color(0xFFCDE8E1),
+    background = Color.Black,
+    surface = Color(0xFF111414),
+    surfaceVariant = Color(0xFF1A1F1F),
+    onSurfaceVariant = Color(0xFFB8C4C1),
+)
 
 @Composable
 private fun App(
-    session: ClientSession,
+    controller: SetuController,
     initialHost: String,
     initialPort: Int,
-    onConnect: (String, Int) -> Unit,
+    rememberManual: (String, Int) -> Unit,
     setImmersive: (Boolean) -> Unit,
     displayInfo: () -> DisplayInfo,
 ) {
-    var screen by rememberSaveable { mutableStateOf(Screen.CONNECT) }
+    val session = controller.session
     val state by session.state.collectAsState()
+    val host by controller.discovery.host.collectAsState()
+    val paused by controller.paused.collectAsState()
+    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(screen) { setImmersive(screen == Screen.STREAM) }
-    LaunchedEffect(state) {
-        if (screen == Screen.STREAM && state is SessionState.Failed) screen = Screen.CONNECT
-    }
+    val streaming = state is SessionState.Streaming
+    LaunchedEffect(streaming) { setImmersive(streaming) }
 
-    when (screen) {
-        Screen.CONNECT -> ConnectScreen(
+    when {
+        streaming -> {
+            BackHandler { controller.userDisconnect() }
+            StreamScreen(controller, state as SessionState.Streaming, host)
+        }
+        showDiagnostics -> {
+            BackHandler { showDiagnostics = false }
+            DiagnosticsScreen(displayInfo(), onClose = { showDiagnostics = false })
+        }
+        else -> HomeScreen(
             state = state,
+            host = host,
+            paused = paused,
             initialHost = initialHost,
             initialPort = initialPort,
-            onConnect = { h, p ->
-                onConnect(h, p)
-                session.connect(h, p)
-                screen = Screen.STREAM
+            onConnect = controller::userConnect,
+            onManual = { h, p ->
+                rememberManual(h, p)
+                controller.connectManually(h, p)
             },
-            onDiagnostics = { screen = Screen.DIAGNOSTICS },
+            onDiagnostics = { showDiagnostics = true },
         )
-        Screen.STREAM -> {
-            BackHandler {
-                session.disconnect()
-                screen = Screen.CONNECT
+    }
+}
+
+// ---------------------------------------------------------------- home
+
+@Composable
+private fun HomeScreen(
+    state: SessionState,
+    host: DiscoveredHost?,
+    paused: Boolean,
+    initialHost: String,
+    initialPort: Int,
+    onConnect: () -> Unit,
+    onManual: (String, Int) -> Unit,
+    onDiagnostics: () -> Unit,
+) {
+    var manualOpen by rememberSaveable { mutableStateOf(false) }
+    Box(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            Modifier.widthIn(max = 560.dp).fillMaxWidth().padding(horizontal = 28.dp, vertical = 48.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Text("Setu", style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.SemiBold)
+            Text(
+                "Use this tablet as a screen for your Linux computer.",
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            StatusCard(state, host, paused, onConnect)
+            if (host == null) SetupSteps()
+
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = { manualOpen = !manualOpen }) {
+                    Text(if (manualOpen) "Hide manual connection" else "Connect by address…")
+                }
+                TextButton(onClick = onDiagnostics) { Text("Diagnostics") }
             }
-            StreamScreen(session, state)
-        }
-        Screen.DIAGNOSTICS -> {
-            BackHandler { screen = Screen.CONNECT }
-            DiagnosticsScreen(displayInfo())
+            AnimatedVisibility(manualOpen) { ManualConnect(initialHost, initialPort, onManual) }
         }
     }
 }
 
 @Composable
-private fun ConnectScreen(
-    state: SessionState,
-    initialHost: String,
-    initialPort: Int,
-    onConnect: (String, Int) -> Unit,
-    onDiagnostics: () -> Unit,
-) {
+private fun StatusCard(state: SessionState, host: DiscoveredHost?, paused: Boolean, onConnect: () -> Unit) {
+    val connecting = state is SessionState.Connecting
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(20.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            when {
+                host != null && paused && !connecting -> StatusDot(Accent)
+                else -> CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp, color = Accent)
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                val (title, detail) = when {
+                    connecting -> "Connecting…" to ((state as SessionState.Connecting).target)
+                    host == null -> "Looking for your computer…" to lastError(state)
+                    paused -> "Found ${host.name}" to "Tap Connect to show its screen here."
+                    else -> "Found ${host.name}" to "Starting…"
+                }
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                if (detail != null) {
+                    Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (host != null && paused && !connecting) Button(onClick = onConnect) { Text("Connect") }
+        }
+    }
+}
+
+@Composable
+private fun StatusDot(color: Color) {
+    Box(Modifier.size(14.dp).clip(CircleShape).background(color))
+}
+
+private fun lastError(state: SessionState): String? {
+    val reason = (state as? SessionState.Failed)?.reason ?: return null
+    return "Last connection: " + when {
+        "ECONNREFUSED" in reason || "refused" in reason -> "the computer isn't running setu"
+        "host closed" in reason || "host stopped" in reason -> "the computer stopped sharing"
+        "ETIMEDOUT" in reason || "timed out" in reason -> "the computer didn't answer"
+        "ENETUNREACH" in reason || "unreachable" in reason -> "no connection to the computer"
+        else -> reason
+    }
+}
+
+@Composable
+private fun SetupSteps() {
+    val ctx = LocalContext.current
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.padding(top = 4.dp)) {
+        Text("To connect", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Step(1, "Connect this tablet to the computer with a USB cable.")
+        Step(2, "Turn on USB tethering on this tablet.") {
+            FilledTonalButton(onClick = { openTetherSettings(ctx) }) { Text("Open tethering settings") }
+        }
+        Step(3, "On the computer, run setu.")
+        Text(
+            "This screen connects by itself as soon as the computer is found.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun Step(n: Int, text: String, action: (@Composable () -> Unit)? = null) {
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Box(
+            Modifier.size(28.dp).clip(CircleShape).background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("$n", color = MaterialTheme.colorScheme.onSecondaryContainer, style = MaterialTheme.typography.labelLarge)
+        }
+        Column(Modifier.weight(1f).padding(top = 3.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text, style = MaterialTheme.typography.bodyLarge)
+            action?.invoke()
+        }
+    }
+}
+
+/** USB tethering lives on different screens per vendor; try the specific one first. */
+private fun openTetherSettings(ctx: Context) {
+    val candidates = listOf(
+        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.TetherSettings")),
+        Intent().setComponent(ComponentName("com.android.settings", "com.android.settings.Settings\$TetherSettingsActivity")),
+        Intent(Settings.ACTION_WIRELESS_SETTINGS),
+        Intent(Settings.ACTION_SETTINGS),
+    )
+    for (i in candidates) {
+        if (runCatching { ctx.startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess) return
+    }
+}
+
+@Composable
+private fun ManualConnect(initialHost: String, initialPort: Int, onConnect: (String, Int) -> Unit) {
     var host by rememberSaveable { mutableStateOf(initialHost) }
     var port by rememberSaveable { mutableStateOf(initialPort.toString()) }
-    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-        Column(Modifier.widthIn(max = 480.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            Text("Setu", style = MaterialTheme.typography.headlineLarge)
-            Text(
-                "Connect to the Linux host. Over USB tethering, use the host's address on the tethering interface " +
-                    "(run `setu doctor` on the host to see it).",
-                style = MaterialTheme.typography.bodyMedium,
-            )
+    val p = port.toIntOrNull()
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(
+            "Only needed for Wi-Fi or when automatic discovery is blocked. On the computer: setu --listen <ip>:7878",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
-                value = host, onValueChange = { host = it.trim() }, label = { Text("Host IP") },
-                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                value = host, onValueChange = { host = it.trim() }, label = { Text("Computer IP") },
+                singleLine = true, modifier = Modifier.weight(1f),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
             )
             OutlinedTextField(
                 value = port, onValueChange = { port = it.filter(Char::isDigit).take(5) }, label = { Text("Port") },
-                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                singleLine = true, modifier = Modifier.width(110.dp),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
-            val p = port.toIntOrNull()
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { onConnect(host, p!!) }, enabled = host.isNotEmpty() && p != null && p in 1..65535) {
-                    Text("Connect")
-                }
-                OutlinedButton(onClick = onDiagnostics) { Text("Diagnostics") }
-            }
-            if (state is SessionState.Failed) {
-                Text("Last session ended: ${state.reason}", color = MaterialTheme.colorScheme.error)
-            }
+        }
+        Button(onClick = { onConnect(host, p!!) }, enabled = host.isNotEmpty() && p != null && p in 1..65535) {
+            Text("Connect")
         }
     }
 }
 
+// ---------------------------------------------------------------- stream
+
 @Composable
-private fun StreamScreen(session: ClientSession, state: SessionState) {
-    var overlay by remember { mutableStateOf(true) }
+private fun StreamScreen(controller: SetuController, state: SessionState.Streaming, host: DiscoveredHost?) {
+    val session = controller.session
+    var controls by remember { mutableStateOf(false) }
+    var showStats by rememberSaveable { mutableStateOf(false) }
     val snap by session.snapshot.collectAsState()
+    val firstFrame by session.hasPicture.collectAsState()
+
+    // Controls fade away by themselves.
+    LaunchedEffect(controls) {
+        if (controls) {
+            kotlinx.coroutines.delay(4000)
+            controls = false
+        }
+    }
+
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         // The video path never touches Compose: MediaCodec renders into this
         // SurfaceView's Surface directly.
         AndroidView(
-            modifier = Modifier.fillMaxSize().clickable { overlay = !overlay },
+            modifier = Modifier.fillMaxSize().clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { controls = !controls },
             factory = { ctx ->
                 SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
@@ -209,42 +389,67 @@ private fun StreamScreen(session: ClientSession, state: SessionState) {
                 }
             },
         )
-        if (overlay) {
-            val cfg = (state as? SessionState.Streaming)?.config
-            val lines = buildList {
-                add(
-                    when (state) {
-                        is SessionState.Connecting -> "connecting ${state.target}…"
-                        is SessionState.Streaming -> "tcp ${state.target}"
-                        is SessionState.Failed -> "failed: ${state.reason}"
-                        SessionState.Idle -> "idle"
-                    },
-                )
-                if (cfg != null) add("${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrateKbps} kbps  enc=${cfg.encoder}")
-                snap?.let { s ->
-                    add("dec=${s.decoder}")
-                    add(String.format(Locale.US, "rx %.1f fps  dec %.1f fps  dropped %d", s.receiveFps, s.decodeFps, s.dropped))
-                    add(String.format(Locale.US, "decode p50 %.1f ms  p95 %.1f ms", s.decodeP50, s.decodeP95))
-                    add(String.format(Locale.US, "capture→rx p50 %.1f ms  (%.1f MB)", s.transportP50, s.bytesReceived / 1e6))
-                }
-                add("tap: toggle overlay · back: disconnect")
-            }
-            Column(Modifier.padding(12.dp).background(Color(0xAA000000)).padding(8.dp)) {
-                lines.forEach { Text(it, color = Color(0xFF7CFC00), fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+
+        if (!firstFrame) {
+            Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator(color = Accent)
+                Spacer(Modifier.height(16.dp))
+                Text("Waiting for the picture…", color = Color.White.copy(alpha = 0.8f))
             }
         }
+
+        AnimatedVisibility(controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter)) {
+            Row(
+                Modifier.padding(16.dp).clip(RoundedCornerShape(28.dp)).background(Color(0xE0151A1A))
+                    .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                StatusDot(Accent)
+                Text(host?.name ?: state.target, color = Color.White)
+                state.config?.let {
+                    Text("${it.width}×${it.height} · ${it.fps} fps", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
+                }
+                TextButton(onClick = { showStats = !showStats }) { Text(if (showStats) "Hide stats" else "Stats") }
+                Button(onClick = controller::userDisconnect) { Text("Disconnect") }
+            }
+        }
+
+        if (showStats) StatsOverlay(state, snap, Modifier.align(Alignment.BottomStart))
     }
 }
 
 @Composable
-private fun DiagnosticsScreen(display: DisplayInfo) {
+private fun StatsOverlay(state: SessionState.Streaming, s: DecoderStats.Snapshot?, modifier: Modifier) {
+    val cfg = state.config
+    val lines = buildList {
+        add("tcp ${state.target}")
+        if (cfg != null) add("${cfg.width}x${cfg.height}@${cfg.fps} ${cfg.bitrateKbps} kbps enc=${cfg.encoder}")
+        if (s != null) {
+            add("dec=${s.decoder}")
+            add(String.format(Locale.US, "rx %.1f fps  dec %.1f fps  dropped %d", s.receiveFps, s.decodeFps, s.dropped))
+            add(String.format(Locale.US, "decode p50 %.1f ms  p95 %.1f ms", s.decodeP50, s.decodeP95))
+            add(String.format(Locale.US, "capture→rx p50 %.1f ms  (%.1f MB)", s.transportP50, s.bytesReceived / 1e6))
+        }
+    }
+    Column(modifier.padding(12.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xAA000000)).padding(10.dp)) {
+        lines.forEach { Text(it, color = Color(0xFF7CFC00), fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+    }
+}
+
+// ---------------------------------------------------------------- diagnostics
+
+@Composable
+private fun DiagnosticsScreen(display: DisplayInfo, onClose: () -> Unit) {
     val decoders = remember { MediaCodecDecoder.describeAvcDecoders() }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(28.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text("Diagnostics", style = MaterialTheme.typography.headlineMedium)
-        val mono = Modifier
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Diagnostics", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+            TextButton(onClick = onClose) { Text("Close") }
+        }
         Text(
             "Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, API ${android.os.Build.VERSION.SDK_INT}",
             fontFamily = FontFamily.Monospace,
@@ -253,7 +458,7 @@ private fun DiagnosticsScreen(display: DisplayInfo) {
             "Display: ${display.width}x${display.height} @ ${display.refreshMilliHz / 1000.0} Hz, ${display.densityDpi} dpi",
             fontFamily = FontFamily.Monospace,
         )
-        Text("H.264 decoders:", style = MaterialTheme.typography.titleMedium, modifier = mono.padding(top = 8.dp))
+        Text("H.264 decoders:", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
         decoders.forEach { d ->
             Text(
                 "${d.name}\n  hw=${d.hardware} lowLatency=${d.lowLatency} max=${d.maxWidth}x${d.maxHeight} " +

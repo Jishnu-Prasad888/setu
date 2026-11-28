@@ -3,6 +3,7 @@
 mod dev_client;
 mod doctor;
 mod host;
+mod tether;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -13,18 +14,25 @@ use std::path::PathBuf;
 #[command(
     name = "setu",
     version,
-    about = "Linux → Android display bridge (M1 prototype)"
+    about = "Linux → Android display bridge",
+    long_about = "Linux → Android display bridge.\n\n\
+        Run `setu` with no arguments to share your screen with the tablet: connect the USB cable, \
+        turn on USB tethering on the tablet and open the Setu app; it connects by itself.",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+    /// Options for the default action (same as `setu stream`).
+    #[command(flatten)]
+    stream: StreamArgs,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
     /// Report detected session, compositor, encoders, network and virtual-output state.
     Doctor,
-    /// Serve one Android client with an H.264 stream.
+    /// Share the screen with the tablet (the default when no command is given).
     Stream(StreamArgs),
     /// Headless stand-in for the Android app (development/CI only).
     DevClient {
@@ -47,14 +55,20 @@ pub enum SourceKind {
 
 #[derive(clap::Args, Debug)]
 pub struct StreamArgs {
-    /// Address to listen on, e.g. the USB-tethering interface IP. 0.0.0.0 is refused unless --allow-any-interface.
+    /// Listen on this exact address instead of finding the USB-tethering link
+    /// automatically (e.g. a Wi-Fi IP). 0.0.0.0 is refused unless --allow-any-interface.
     #[arg(long)]
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
+    /// TCP port when the address is found automatically.
+    #[arg(long, default_value_t = 7878)]
+    port: u16,
     /// Listen on all interfaces even though M1 has no authentication.
     #[arg(long)]
     allow_any_interface: bool,
-    #[arg(long, value_enum, default_value = "file")]
-    source: SourceKind,
+    /// What to stream. Default: `portal` (your screen) in builds with live
+    /// sources, otherwise `file`.
+    #[arg(long, value_enum)]
+    source: Option<SourceKind>,
     /// H.264 Annex-B file for `--source file`.
     #[arg(long)]
     file: Option<PathBuf>,
@@ -101,12 +115,18 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    match cli.cmd.unwrap_or(Cmd::Stream(cli.stream)) {
         Cmd::Doctor => doctor::run(),
         Cmd::DevClient { connect, seconds } => dev_client::run(connect, seconds).await,
-        Cmd::Stream(args) => {
+        Cmd::Stream(mut args) => {
+            args.source.get_or_insert(if cfg!(feature = "gstreamer") {
+                SourceKind::Portal
+            } else {
+                SourceKind::File
+            });
             #[cfg(feature = "gstreamer")]
-            if args.source == SourceKind::Portal {
+            if args.source == Some(SourceKind::Portal) {
                 // The portal session must outlive every pipeline built on it.
                 let cap = bridge_capture::portal::open_monitor(!args.choose_again).await?;
                 if let Some((pw, ph)) = cap.size {
@@ -141,7 +161,7 @@ async fn main() -> Result<()> {
 
 fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>> {
     let (w, h) = args.size;
-    match args.source {
+    match args.source.unwrap_or(SourceKind::File) {
         SourceKind::File => {
             let path = args
                 .file

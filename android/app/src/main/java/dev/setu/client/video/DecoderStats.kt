@@ -8,6 +8,9 @@ class DecoderStats {
     @Volatile var decoderName: String = "-"
     @Volatile var dropped: Long = 0
 
+    /** Called once per session, from the decoder thread, when the first picture is out. */
+    @Volatile var onFirstDecode: (() -> Unit)? = null
+
     private val lock = Any()
     private val decodeMs = Ring(240)
     private val transportMs = Ring(240)
@@ -26,9 +29,23 @@ class DecoderStats {
         if (transportLatencyMs != null) transportMs.add(transportLatencyMs)
     }
 
-    fun recordDecode(ms: Double) = synchronized(lock) {
-        framesDecoded++
-        decodeMs.add(ms)
+    fun recordDecode(ms: Double) {
+        val first = synchronized(lock) {
+            framesDecoded++
+            decodeMs.add(ms)
+            framesDecoded == 1L
+        }
+        if (first) onFirstDecode?.invoke()
+    }
+
+    /** Start a new session's numbers. */
+    fun reset() = synchronized(lock) {
+        dropped = 0
+        decoderName = "-"
+        decodeMs.clear()
+        transportMs.clear()
+        framesReceived = 0; framesDecoded = 0; bytesReceived = 0
+        lastT = System.nanoTime(); lastRx = 0; lastDec = 0
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {
@@ -65,6 +82,9 @@ class DecoderStats {
         private var i = 0
         fun add(x: Double) {
             v[i] = x; i = (i + 1) % v.size; if (n < v.size) n++
+        }
+        fun clear() {
+            n = 0; i = 0
         }
         fun percentile(p: Double): Double {
             if (n == 0) return Double.NaN

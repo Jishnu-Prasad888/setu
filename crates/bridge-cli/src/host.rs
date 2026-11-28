@@ -2,6 +2,7 @@
 //! metrics. Sessions are served one at a time (single client in M1).
 
 use crate::StreamArgs;
+use crate::tether;
 use anyhow::{Context, Result, anyhow, bail};
 use bridge_encoder::{EncodedAu, VideoSource, monotonic_us};
 use bridge_protocol::control::control_message::Msg;
@@ -12,6 +13,7 @@ use bridge_protocol::{Channel, Frame, flags};
 use bridge_transport::tcp::{Listener, TcpReader, TcpWriter};
 use bridge_transport::{Offer, TransportError, VideoQueue};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,40 +23,103 @@ use tracing::{info, warn};
 /// Q3 depth (docs/VIDEO_PIPELINE.md).
 const VIDEO_QUEUE_DEPTH: usize = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLIENT_SILENCE: Duration = Duration::from_secs(3);
 
 pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result<()> {
-    let listener = Listener::bind(args.listen, args.allow_any_interface).await?;
-    info!(
-        "listening on {} — connect the Android app to this address",
-        listener.local_addr()?
-    );
     let deadline = args
         .duration_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
     loop {
-        let until_deadline = async {
-            match deadline {
-                Some(d) => tokio::time::sleep_until(d.into()).await,
-                None => std::future::pending().await,
+        // Where to listen: an explicit --listen, or the USB-tethering link
+        // (waits until the tablet is plugged in with tethering on).
+        let (addr, link) = match args.listen {
+            Some(a) => {
+                let link = tether::ipv4_links()
+                    .into_iter()
+                    .find(|l| std::net::IpAddr::V4(l.addr) == a.ip());
+                (a, link)
+            }
+            None => {
+                let link = tokio::select! {
+                    l = tether::wait_for_tether() => l,
+                    _ = tokio::signal::ctrl_c() => { info!("interrupted"); return Ok(()); }
+                    _ = sleep_until_opt(deadline) => { info!("duration reached"); return Ok(()); }
+                };
+                (SocketAddr::new(link.addr.into(), args.port), Some(link))
             }
         };
-        let accepted = tokio::select! {
-            r = listener.accept() => r?,
-            _ = tokio::signal::ctrl_c() => { info!("interrupted"); return Ok(()); }
-            _ = until_deadline => { info!("duration reached"); return Ok(()); }
-        };
-        let (reader, writer, tinfo) = accepted;
-        info!(peer = %tinfo.peer, "client connected");
-        match run_session(&args, source.as_mut(), reader, writer, deadline).await {
-            Ok(End::Interrupted) => return Ok(()),
-            Ok(End::Deadline) => {
-                info!("duration reached");
-                return Ok(());
+        let listener = match Listener::bind(addr, args.allow_any_interface).await {
+            Ok(l) => l,
+            Err(e) if args.listen.is_none() => {
+                // The link went away between detection and bind; start over.
+                warn!("could not listen on {addr}: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
             }
-            Ok(End::ClientLeft(why)) => info!("session ended: {why}"),
-            Err(e) => warn!("session failed: {e:#}"),
+            Err(e) => return Err(e.into()),
+        };
+        match &link {
+            Some(l) => info!(
+                "ready on {} via {} — open Setu on the tablet; it connects automatically",
+                listener.local_addr()?,
+                l.iface
+            ),
+            None => info!(
+                "listening on {} — enter this address in the app",
+                listener.local_addr()?
+            ),
         }
-        info!("waiting for the next client");
+        let _beacon = link
+            .clone()
+            .map(|l| AbortOnDrop(tokio::spawn(tether::beacon(l, addr.port()))));
+
+        // Serve clients until the link changes (unplug, new DHCP address).
+        let mut check = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            let accepted = tokio::select! {
+                r = listener.accept() => r?,
+                _ = check.tick(), if args.listen.is_none() => {
+                    if link.as_ref().is_some_and(|l| !tether::still_up(l)) {
+                        info!("tablet link went away");
+                        break;
+                    }
+                    continue;
+                }
+                _ = tokio::signal::ctrl_c() => { info!("interrupted"); return Ok(()); }
+                _ = sleep_until_opt(deadline) => { info!("duration reached"); return Ok(()); }
+            };
+            let (reader, writer, tinfo) = accepted;
+            info!(peer = %tinfo.peer, "tablet connected");
+            match run_session(&args, source.as_mut(), reader, writer, deadline).await {
+                Ok(End::Interrupted) => return Ok(()),
+                Ok(End::Deadline) => {
+                    info!("duration reached");
+                    return Ok(());
+                }
+                Ok(End::ClientLeft(why)) => info!("session ended: {why}"),
+                Err(e) => warn!("session failed: {e:#}"),
+            }
+            if link.as_ref().is_some_and(|l| !tether::still_up(l)) {
+                info!("tablet link went away");
+                break;
+            }
+            info!("waiting for the tablet to reconnect");
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d.into()).await,
+        None => std::future::pending().await,
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -186,7 +251,11 @@ async fn run_session(
         let ctrl_seq = ctrl_seq.clone();
         tokio::spawn(async move {
             loop {
-                let f = reader.read_frame().await?;
+                // The client pings every 250 ms; silence means the cable was
+                // pulled or the app was killed without closing the socket.
+                let f = tokio::time::timeout(CLIENT_SILENCE, reader.read_frame())
+                    .await
+                    .map_err(|_| anyhow!("the tablet stopped responding"))??;
                 if f.header.channel != Channel::Control {
                     continue; // input/telemetry from the client are not used in M1
                 }
