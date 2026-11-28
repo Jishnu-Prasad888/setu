@@ -6,6 +6,38 @@ Setu turns an Android phone or tablet into an additional display for a Linux des
 
 The Linux desktop's own display settings handle Extend, Mirror, placement, resolution and the primary display. Setu creates the virtual output through a compositor- or driver-specific adapter, captures it, encodes it as H.264, sends it over USB (primary) or Wi-Fi (secondary), and decodes it on Android with MediaCodec.
 
+## Install
+
+Download both files from the [latest release](https://github.com/Jishnu-Prasad888/setu/releases/latest).
+
+### On the computer
+
+Requirements:
+- Linux on x86_64, with the **COSMIC** desktop on Wayland (tested on Pop!_OS 24.04, cosmic-comp 1.0).
+- A kernel whose `vkms` module supports configfs. This is needed only for `setu start`; `setu doctor` checks it.
+- GStreamer 1.24 or newer with PipeWire support:
+
+```sh
+sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+                 gstreamer1.0-pipewire gstreamer1.0-vaapi
+```
+
+Then install the binary:
+
+```sh
+tar xzf setu-v0.1.0-linux-x86_64.tar.gz
+install -Dm755 setu-v0.1.0-linux-x86_64/setu ~/.local/bin/setu
+setu doctor        # checks desktop, screen sharing, encoders, USB tethering
+```
+
+`setu` picks the best H.264 encoder it finds at startup: Intel/AMD VA-API, NVIDIA NVENC or software openh264.
+
+### On the tablet
+
+- Android 10 or newer with a hardware H.264 decoder (tested on a Samsung Galaxy Tab, SM-X610).
+- Copy `setu-v0.1.0.apk` to the tablet and open it, allowing "install unknown apps" for your file manager when asked. Or run `adb install setu-v0.1.0.apk`.
+- The APK is a debug-signed development build. Uninstall it before installing a build signed with a different key.
+
 ## Use it
 
 ```sh
