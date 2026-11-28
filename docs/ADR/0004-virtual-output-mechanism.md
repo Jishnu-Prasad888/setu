@@ -1,6 +1,6 @@
 # ADR 0004: Virtual output via vkms (configfs)
 
-- Status: Proposed — pending spike S1
+- Status: Accepted for prototype (S1 core path validated 2026-11-28; Settings/Mirror checks pending)
 - Date: 2026-11-28
 
 ## Context

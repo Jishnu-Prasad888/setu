@@ -1,6 +1,6 @@
 # S5: Android toolchain and tablet decoder
 
-**Status: not run yet.**
+**Status: toolchain installed (2026-11-28):** `~/Android/Sdk` has cmdline-tools, platform-tools r37.0.3, platform 35 and build-tools 35.0.0. JDK 21. Decoder check waiting on the tablet.
 
 ## Toolchain plan
 

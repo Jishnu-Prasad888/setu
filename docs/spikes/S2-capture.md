@@ -1,6 +1,6 @@
 # S2: capture a specific output
 
-**Status: blocked.** Waiting on the `gstreamer1.0-pipewire` package (`pipewiresrc` is missing) and S1.
+**Status: ready to run.** `gstreamer1.0-pipewire` 1.6.8 is installed and S1 works. It needs someone to pick the monitor in the portal dialog.
 
 ## Plan
 

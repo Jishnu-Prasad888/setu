@@ -8,7 +8,7 @@
 
 | Compositor | Version | Distro | GPU | Output creation | Native settings | Capture | Extend | Clone | Disconnect cleanup |
 |---|---|---|---|---|---|---|---|---|---|
-| COSMIC | cosmic-comp 1.0 | Pop!_OS 24.04 | Intel RPL UHD + RTX 4050 | TBD (S1) | TBD | TBD (S2) | TBD | TBD | TBD |
+| COSMIC | cosmic-comp 1.0 | Pop!_OS 24.04 | Intel RPL UHD + RTX 4050 | ✅ vkms (S1) | ⏳ | TBD (S2) | auto | ⏳ | ✅ (re-add needs delay) |
 
 ## Android device matrix
 

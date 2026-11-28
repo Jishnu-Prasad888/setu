@@ -14,7 +14,7 @@ The Linux desktop's own display settings handle Extend, Mirror, placement, resol
 |---|---|
 | Wire framing (`bridge-protocol`) | Implemented, unit-tested |
 | First compositor target | COSMIC (cosmic-comp 1.0), see [ADR 0003](docs/ADR/0003-first-compositor-cosmic.md) |
-| Virtual output | vkms over configfs, **unvalidated**, see [S1](docs/spikes/S1-vkms-cosmic.md) |
+| Virtual output | vkms over configfs: hot-plug, mode change and removal validated on COSMIC ([S1](docs/spikes/S1-vkms-cosmic.md)) |
 | Capture / encode / transport / Android | Spikes in progress, see [docs/spikes](docs/spikes/) |
 
 ## Layout
