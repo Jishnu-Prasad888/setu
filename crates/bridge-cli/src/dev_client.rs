@@ -115,8 +115,8 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
                     let host_now = monotonic_us() as i64 + offset;
                     lat_ms.push((host_now - f.header.capture_ts_us as i64) as f64 / 1000.0);
                 }
-                // Exercise the keyframe-request path once, mid-stream.
-                if !sent_key_req && start.elapsed() > Duration::from_secs(1) {
+                // Exercise the keyframe-request path once, mid-GOP (not on a 1 s boundary).
+                if !sent_key_req && start.elapsed() > Duration::from_millis(1500) {
                     w.write_frame(&ctrl(Msg::KeyframeRequest(KeyframeRequest {})))
                         .await?;
                     sent_key_req = true;

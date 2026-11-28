@@ -16,8 +16,8 @@ The Linux desktop's own display settings handle Extend, Mirror, placement, resol
 | First compositor target | COSMIC (cosmic-comp 1.0), see [ADR 0003](docs/ADR/0003-first-compositor-cosmic.md) |
 | Virtual output | vkms over configfs: hot-plug, mode change and removal validated on COSMIC ([S1](docs/spikes/S1-vkms-cosmic.md)) |
 | Control protocol, TCP transport, bounded video queue | Implemented, tested |
-| `setu stream` / `doctor` / `dev-client` | Implemented. File source works; the live GStreamer source is feature-gated and needs dev headers |
-| Android client (MediaCodec → SurfaceView) | Written; build pending (needs a JDK, see below) |
+| `setu stream` / `doctor` / `dev-client` | Implemented. File source and live test-pattern source (`--features gstreamer`) both pass a 30 s loopback soak at 1080p60 |
+| Android client (MediaCodec → SurfaceView) | Builds; unit tests pass; not yet run on a device |
 | Portal capture | Not yet (spike S2) |
 
 ## Layout

@@ -18,4 +18,10 @@ Every buffer in the path is listed here. Keep this table current.
 
 ## Encoder settings (low latency)
 
-No B-frames, a GOP of about 1 s (configurable), CBR, no lookahead, and SPS/PPS on every IDR. Encoders are chosen at runtime from what is installed (S3). No vendor is hardcoded.
+No B-frames, a GOP of about 1 s, VBR (CBR filler wastes bandwidth, see S3), no lookahead, and SPS/PPS on every IDR.
+
+Encoders are chosen at runtime by trial encode. A trial must start with an IDR and answer a mid-stream keyframe request with an IDR. No vendor is hardcoded.
+
+## Timestamps
+
+`capture_ts_us = base_time + PTS` is taken **at encoder input** and matched to encoder output (by PTS, else FIFO). Output PTS isn't trusted, because `nvcudah264enc` shifts it by 1 h. Keyframe requests go in as a downstream force-key-unit event just ahead of the next input buffer.

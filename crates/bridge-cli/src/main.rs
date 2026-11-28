@@ -4,7 +4,7 @@ mod dev_client;
 mod doctor;
 mod host;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -142,7 +142,7 @@ fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>
         }
         #[cfg(not(feature = "gstreamer"))]
         SourceKind::Test | SourceKind::Portal => {
-            bail!("this build has no live sources; rebuild with `--features gstreamer`")
+            anyhow::bail!("this build has no live sources; rebuild with `--features gstreamer`")
         }
     }
 }

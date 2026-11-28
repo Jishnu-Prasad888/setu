@@ -16,13 +16,13 @@
 //! clock as [`crate::monotonic_us`].
 
 use crate::{
-    AuSink, EncodedAu, KeyframeHandle, SourceError, SourceInfo, VideoSource, monotonic_us,
+    AuSink, EncodedAu, KeyframeHandle, SourceError, SourceInfo, VideoSource, annexb, monotonic_us,
 };
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gstreamer_video as gst_video;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -49,12 +49,16 @@ struct Candidate {
 const CANDIDATES: &[Candidate] = &[
     Candidate {
         element: "vah264lpenc",
-        convert: "vapostproc ! video/x-raw(memory:VAMemory),format=NV12",
+        // Not vapostproc: from system memory it capped the live 1080p
+        // pipeline at ~45 fps (M1 test). Revisit for DMA-BUF capture (S2).
+        convert: "videoconvert ! video/x-raw,format=NV12",
         props: "b-frames=0 key-int-max={fps} rate-control=vbr bitrate={kbps} target-usage=7",
     },
     Candidate {
         element: "vah264enc",
-        convert: "vapostproc ! video/x-raw(memory:VAMemory),format=NV12",
+        // Not vapostproc: from system memory it capped the live 1080p
+        // pipeline at ~45 fps (M1 test). Revisit for DMA-BUF capture (S2).
+        convert: "videoconvert ! video/x-raw,format=NV12",
         props: "b-frames=0 key-int-max={fps} rate-control=vbr bitrate={kbps} target-usage=7",
     },
     Candidate {
@@ -83,13 +87,60 @@ fn encoder_fragment(c: &Candidate, fps: u32, kbps: u32) -> String {
     format!("{} ! {} name=enc {}", c.convert, c.element, props)
 }
 
-/// Run a short encode to EOS. Returns the error text on failure.
+/// Run a short encode to EOS and check that the encoder honours a
+/// mid-stream keyframe request (the drop-recovery path depends on it).
+/// Returns the error text on failure.
 fn trial_encode(fragment: &str, w: u32, h: u32, fps: u32) -> Result<(), String> {
+    const FRAMES: u64 = 20;
+    const FORCE_AT: u64 = 10; // well inside the GOP (key-int = fps >= 20)
     let desc = format!(
-        "videotestsrc num-buffers=10 ! video/x-raw,width={w},height={h},framerate={fps}/1 ! {fragment} \
-         ! h264parse ! fakesink sync=false"
+        "videotestsrc num-buffers={FRAMES} ! video/x-raw,width={w},height={h},framerate={fps}/1 ! {fragment} \
+         ! h264parse name=parse ! video/x-h264,stream-format=byte-stream,alignment=au ! fakesink sync=false"
     );
-    let p = gst::parse::launch(&desc).map_err(|e| e.to_string())?;
+    let p = gst::parse::launch(&desc)
+        .map_err(|e| e.to_string())?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let enc = p.by_name("enc").ok_or("no encoder")?;
+    let parse = p.by_name("parse").ok_or("no parser")?;
+
+    let seen_in = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    enc.static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, {
+            let seen_in = seen_in.clone();
+            move |pad, _| {
+                if seen_in.fetch_add(1, Ordering::SeqCst) == FORCE_AT {
+                    pad.send_event(
+                        gst_video::DownstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build(),
+                    );
+                }
+                gst::PadProbeReturn::Ok
+            }
+        });
+    let idr_frames: Arc<Mutex<Vec<u64>>> = Arc::default();
+    parse
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, {
+            let (idr_frames, n) = (
+                idr_frames.clone(),
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            );
+            move |_, info| {
+                let i = n.fetch_add(1, Ordering::SeqCst);
+                if let Some(b) = info.buffer()
+                    && let Ok(m) = b.map_readable()
+                    && annexb::is_keyframe(m.as_slice())
+                {
+                    idr_frames.lock().unwrap().push(i);
+                }
+                gst::PadProbeReturn::Ok
+            }
+        });
+
     p.set_state(gst::State::Playing)
         .map_err(|e| e.to_string())?;
     let bus = p.bus().expect("pipeline has a bus");
@@ -105,7 +156,19 @@ fn trial_encode(fragment: &str, w: u32, h: u32, fps: u32) -> Result<(), String> 
         None => Err("timed out".into()),
     };
     let _ = p.set_state(gst::State::Null);
-    r
+    r?;
+    let idrs = idr_frames.lock().unwrap().clone();
+    if idrs.first() != Some(&0) {
+        return Err(format!(
+            "stream does not start with an IDR (IDRs at {idrs:?})"
+        ));
+    }
+    if !idrs.iter().any(|&i| i >= FORCE_AT) {
+        return Err(format!(
+            "ignored a keyframe request at frame {FORCE_AT} (IDRs at {idrs:?})"
+        ));
+    }
+    Ok(())
 }
 
 /// Pick an encoder: `choice` is "auto" or an element name.
@@ -141,6 +204,25 @@ pub fn select_encoder(
         tried.push(format!("unknown encoder '{choice}'"));
     }
     Err(SourceError::NoEncoder(tried.join("; ")))
+}
+
+#[derive(Clone, Copy)]
+struct Entered {
+    pts_ns: Option<u64>,
+    capture_ts_us: u64,
+    at_us: u64,
+}
+
+/// Match an encoder output to the frame that produced it (see `start`).
+fn take_entry(q: &mut VecDeque<Entered>, out_pts_ns: Option<u64>) -> Option<Entered> {
+    if let Some(p) = out_pts_ns
+        && let Some(i) = q.iter().position(|e| e.pts_ns == Some(p))
+    {
+        // Older entries were dropped inside the encoder.
+        q.drain(..i);
+        return q.pop_front();
+    }
+    q.pop_front()
 }
 
 pub struct GstSource {
@@ -236,57 +318,71 @@ impl VideoSource for GstSource {
             .and_then(|e| e.downcast::<gst_app::AppSink>().ok())
             .ok_or_else(|| SourceError::Pipeline("no appsink".into()))?;
 
-        // Encode latency: encoder sink-pad entry time keyed by PTS.
-        let entered: Arc<Mutex<HashMap<u64, u64>>> = Arc::default();
+        // Capture time and encode latency are recorded where a frame enters
+        // the encoder, then matched to encoder output. Some encoders rewrite
+        // timestamps (nvcudah264enc shifts PTS by exactly 1 h on GStreamer
+        // 1.24), so output PTS can't be trusted. Match on PTS when it agrees,
+        // otherwise take the oldest entry: with no B-frames, output order is
+        // input order. Bounded to 64 entries.
+        let entered: Arc<Mutex<VecDeque<Entered>>> = Arc::default();
         {
             let entered = entered.clone();
+            let pipeline_weak = pipeline.downgrade();
+            let force_key = self.force_key.clone();
             enc.static_pad("sink").expect("encoder sink pad").add_probe(
                 gst::PadProbeType::BUFFER,
-                move |_, info| {
-                    if let Some(pts) = info.buffer().and_then(|b| b.pts()) {
-                        let mut m = entered.lock().unwrap();
-                        if m.len() > 256 {
-                            m.clear(); // bound: encoder may drop frames
-                        }
-                        m.insert(pts.nseconds(), monotonic_us());
+                move |pad, info| {
+                    // Keyframe requests go in as a *downstream* force-key-unit
+                    // event just ahead of this buffer. vah264lpenc ignored the
+                    // upstream variant on its src pad (M1 test); all four
+                    // encoders honour this one. The pad stream lock is
+                    // recursive, so sending from the probe is safe.
+                    if force_key.swap(false, Ordering::SeqCst) {
+                        let ev = gst_video::DownstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build();
+                        pad.send_event(ev);
                     }
+                    let now = monotonic_us();
+                    let pts = info.buffer().and_then(|b| b.pts());
+                    let base = pipeline_weak.upgrade().and_then(|p| p.base_time());
+                    let capture_ts_us = match (base, pts) {
+                        (Some(b), Some(p)) => (b + p).useconds(),
+                        _ => now,
+                    };
+                    let mut q = entered.lock().unwrap();
+                    if q.len() >= 64 {
+                        q.pop_front();
+                    }
+                    q.push_back(Entered {
+                        pts_ns: pts.map(|p| p.nseconds()),
+                        capture_ts_us,
+                        at_us: now,
+                    });
                     gst::PadProbeReturn::Ok
                 },
             );
         }
 
-        // Keyframe requests: an upstream force-key-unit event on the
-        // encoder's src pad, sent from the appsink thread when flagged.
-        let enc_src = enc.static_pad("src").expect("encoder src pad");
-        let force_key = self.force_key.clone();
-        let pipeline_weak = pipeline.downgrade();
         appsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |s| {
-                    if force_key.swap(false, Ordering::SeqCst) {
-                        let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build();
-                        enc_src.send_event(ev);
-                    }
                     let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     let buf = sample.buffer().ok_or(gst::FlowError::Error)?;
                     let map = buf.map_readable().map_err(|_| gst::FlowError::Error)?;
-                    let pts = buf.pts();
-                    let base = pipeline_weak.upgrade().and_then(|p| p.base_time());
                     let now = monotonic_us();
-                    let capture_ts_us = match (base, pts) {
-                        (Some(b), Some(p)) => (b + p).useconds(),
-                        _ => now,
-                    };
-                    let encode_latency_us = pts
-                        .and_then(|p| entered.lock().unwrap().remove(&p.nseconds()))
-                        .map(|t| now.saturating_sub(t));
+                    let entry = take_entry(
+                        &mut entered.lock().unwrap(),
+                        buf.pts().map(|p| p.nseconds()),
+                    );
+                    let data = map.as_slice().to_vec();
                     sink(EncodedAu {
-                        data: map.as_slice().to_vec(),
-                        keyframe: !buf.flags().contains(gst::BufferFlags::DELTA_UNIT),
-                        capture_ts_us,
-                        encode_latency_us,
+                        // The bitstream is authoritative: vah264lpenc's buffer
+                        // flags disagreed with the actual IDR NALs (M1 test).
+                        keyframe: annexb::is_keyframe(&data),
+                        data,
+                        capture_ts_us: entry.map_or(now, |e| e.capture_ts_us),
+                        encode_latency_us: entry.map(|e| now.saturating_sub(e.at_us)),
                     });
                     Ok(gst::FlowSuccess::Ok)
                 })
