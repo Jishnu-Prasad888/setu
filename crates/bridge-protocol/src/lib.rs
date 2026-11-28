@@ -14,10 +14,18 @@
 //! 20     4    payload_len
 //! ```
 //!
-//! This crate performs no I/O. Control-message (protobuf) definitions are
-//! added in Milestone 1.
+//! This crate performs no I/O. Control-channel payloads are protobuf
+//! messages generated from `proto/setu/v1/control.proto` ([`control`]).
 
 use thiserror::Error;
+
+/// Generated control-channel messages (`setu.v1`).
+pub mod control {
+    include!(concat!(env!("OUT_DIR"), "/setu.v1.rs"));
+}
+
+mod frame;
+pub use frame::{Frame, FrameDecoder};
 
 pub const MAGIC: [u8; 4] = *b"SETU";
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -78,6 +86,12 @@ pub enum FrameError {
     ReservedFlags(u16),
     #[error("payload length {0} exceeds maximum {MAX_PAYLOAD_LEN}")]
     PayloadTooLarge(u32),
+    #[error("header payload_len does not match payload size")]
+    LengthMismatch,
+    #[error("expected a control frame, got {0:?}")]
+    WrongChannel(Channel),
+    #[error("malformed control payload")]
+    BadControlPayload,
 }
 
 impl FrameHeader {

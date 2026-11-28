@@ -5,3 +5,8 @@ edition.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+prost = "0.14"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.10"

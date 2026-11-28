@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+bridge-protocol = { path = "../bridge-protocol" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

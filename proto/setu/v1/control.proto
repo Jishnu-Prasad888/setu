@@ -1,0 +1,99 @@
+// Setu control-channel messages (channel 0). Shared source of truth for the
+// Rust host (prost) and the Android client (protobuf-kotlin-lite).
+// Wire framing is NOT protobuf; see docs/PROTOCOL.md.
+syntax = "proto3";
+
+package setu.v1;
+
+option java_package = "dev.setu.protocol.v1";
+option java_multiple_files = true;
+
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_HOST = 1;
+  ROLE_CLIENT = 2;
+}
+
+enum Codec {
+  CODEC_UNSPECIFIED = 0;
+  CODEC_H264 = 1;
+}
+
+message Hello {
+  uint32 proto_version = 1;
+  Role role = 2;
+  string device_id = 3;
+  string software = 4;
+}
+
+message DecoderInfo {
+  Codec codec = 1;
+  string name = 2;
+  bool hardware = 3;
+  bool low_latency = 4;
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+  repeated uint32 profiles = 7;
+}
+
+message ClientCapabilities {
+  repeated DecoderInfo decoders = 1;
+  uint32 display_width = 2;
+  uint32 display_height = 3;
+  uint32 display_refresh_millihz = 4;
+  uint32 density_dpi = 5;
+}
+
+message VideoConfig {
+  Codec codec = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  uint32 bitrate_kbps = 5;
+  string encoder = 6;
+}
+
+message KeyframeRequest {}
+
+message BitrateUpdate {
+  uint32 bitrate_kbps = 1;
+}
+
+// NTP-style clock-offset estimation. Sender fills t0 (its monotonic µs);
+// receiver echoes t0 and adds t1 (its monotonic µs at receipt).
+message Ping {
+  uint64 t0_us = 1;
+}
+
+message Pong {
+  uint64 t0_us = 1;
+  uint64 t1_us = 2;
+}
+
+message ClientStats {
+  float receive_fps = 1;
+  float decode_fps = 2;
+  uint32 frames_dropped = 3;
+  float decode_latency_ms_p50 = 4;
+  float decode_latency_ms_p95 = 5;
+  float transport_latency_ms_p50 = 6;
+  uint64 bytes_received = 7;
+}
+
+message SessionStop {
+  string reason = 1;
+}
+
+message ControlMessage {
+  oneof msg {
+    Hello hello = 1;
+    ClientCapabilities client_capabilities = 2;
+    VideoConfig video_config = 3;
+    KeyframeRequest keyframe_request = 4;
+    BitrateUpdate bitrate_update = 5;
+    Ping ping = 6;
+    Pong pong = 7;
+    ClientStats client_stats = 8;
+    SessionStop session_stop = 9;
+  }
+}
