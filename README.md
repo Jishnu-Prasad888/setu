@@ -8,14 +8,17 @@ The Linux desktop's own display settings handle Extend, Mirror, placement, resol
 
 ## Status
 
-**Milestone 0: feasibility.** Nothing here is usable yet.
+**Milestone 1: video transport prototype.** The host↔client loop works over loopback; the tablet run is pending.
 
 | Area | State |
 |---|---|
 | Wire framing (`bridge-protocol`) | Implemented, unit-tested |
 | First compositor target | COSMIC (cosmic-comp 1.0), see [ADR 0003](docs/ADR/0003-first-compositor-cosmic.md) |
 | Virtual output | vkms over configfs: hot-plug, mode change and removal validated on COSMIC ([S1](docs/spikes/S1-vkms-cosmic.md)) |
-| Capture / encode / transport / Android | Spikes in progress, see [docs/spikes](docs/spikes/) |
+| Control protocol, TCP transport, bounded video queue | Implemented, tested |
+| `setu stream` / `doctor` / `dev-client` | Implemented. File source works; the live GStreamer source is feature-gated and needs dev headers |
+| Android client (MediaCodec → SurfaceView) | Written; build pending (needs a JDK, see below) |
+| Portal capture | Not yet (spike S2) |
 
 ## Layout
 
@@ -34,7 +37,27 @@ docs/                    architecture, protocol, ADRs, spike reports
 
 ```sh
 cargo test --workspace
+cargo build -p bridge-cli                       # file source only
+cargo build -p bridge-cli --features gstreamer  # + live test-pattern source
+                                                # (needs libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev)
 ```
+
+Android, with JDK 17 and `ANDROID_HOME` / `android/local.properties` pointing at the SDK:
+
+```sh
+cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+## Try it
+
+```sh
+setu doctor                                      # what's detected on this machine
+scripts/make-test-clip.sh                        # tests/media/ball-1920x1080p60.h264
+setu stream --listen <host-ip>:7878 --file tests/media/ball-1920x1080p60.h264 --metrics m.jsonl
+# Android app: enter <host-ip> and port 7878, then Connect
+```
+
+`<host-ip>` is the host's address on the USB-tethering interface (`usb0`/`enx*`; shown by `setu doctor`), or on Wi-Fi as the M1 fallback. M1 has no authentication: listen only on a specific interface.
 
 ## Docs
 

@@ -69,7 +69,7 @@ class MainActivity : ComponentActivity() {
                         initialHost = prefs.getString("host", "") ?: "",
                         initialPort = prefs.getInt("port", 7878),
                         onConnect = { h, p -> prefs.edit().putString("host", h).putInt("port", p).apply() },
-                        setImmersive = ::setImmersive,
+                        setImmersive = ::applyImmersive,
                         displayInfo = ::displayInfo,
                     )
                 }
@@ -82,7 +82,7 @@ class MainActivity : ComponentActivity() {
         if (isFinishing) session.close()
     }
 
-    private fun setImmersive(on: Boolean) {
+    private fun applyImmersive(on: Boolean) {
         val c = WindowInsetsControllerCompat(window, window.decorView)
         WindowCompat.setDecorFitsSystemWindows(window, !on)
         if (on) {
