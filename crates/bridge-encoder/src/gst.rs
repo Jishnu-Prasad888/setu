@@ -32,8 +32,9 @@ use tracing::{info, warn};
 pub enum Capture {
     /// `videotestsrc` with a clock overlay (glass-to-glass measurements).
     TestPattern,
-    /// ScreenCast portal → PipeWire. Lands with spike S2.
-    Portal,
+    /// A PipeWire stream from the ScreenCast portal (`bridge_capture::portal`).
+    /// `fd` must stay open while the source runs; `pipewiresrc` dups it.
+    PipeWire { fd: i32, node: u32 },
 }
 
 /// One candidate encoder: element name, how to get frames into it, and
@@ -245,11 +246,6 @@ impl GstSource {
         encoder: &str,
     ) -> Result<Self, SourceError> {
         gst::init().map_err(|e| SourceError::Pipeline(e.to_string()))?;
-        if capture == Capture::Portal {
-            return Err(SourceError::Pipeline(
-                "portal capture is not implemented yet (spike S2); use --source test or --source file".into(),
-            ));
-        }
         let frag = select_encoder(encoder, w, h, fps, kbps)?;
         let element = CANDIDATES
             .iter()
@@ -286,7 +282,17 @@ impl GstSource {
                  ! clockoverlay time-format=\"%H:%M:%S\" font-desc=\"Sans 40\" halignment=center valignment=top \
                  ! timeoverlay font-desc=\"Sans 40\" halignment=center valignment=bottom"
             ),
-            Capture::Portal => unreachable!("rejected in new()"),
+            // Frames arrive on damage only. keepalive-time re-sends the last
+            // frame on a static screen so keyframe requests are answered
+            // within 100 ms. videorate caps a 144 Hz monitor at the stream
+            // fps (drop only, never duplicates). videoscale letterboxes the monitor into the
+            // stream size (normally identical: the virtual output's mode is
+            // set to the stream size).
+            Capture::PipeWire { fd, node } => format!(
+                "pipewiresrc fd={fd} path={node} always-copy=false keepalive-time=100 do-timestamp=true \
+                 ! videorate drop-only=true max-rate={fps} \
+                 ! videoscale ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1"
+            ),
         }
     }
 }

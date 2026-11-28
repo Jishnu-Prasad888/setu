@@ -3,4 +3,11 @@ name = "bridge-capture"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# ScreenCast portal session (xdg-desktop-portal over D-Bus).
+portal = ["dep:ashpd", "dep:tracing"]
+
 [dependencies]
+thiserror.workspace = true
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"], optional = true }
+tracing = { version = "0.1", optional = true }

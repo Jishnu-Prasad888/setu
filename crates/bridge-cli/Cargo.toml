@@ -8,12 +8,13 @@ name = "setu"
 path = "src/main.rs"
 
 [features]
-gstreamer = ["bridge-encoder/gstreamer"]
+gstreamer = ["bridge-encoder/gstreamer", "dep:bridge-capture", "bridge-capture/portal"]
 
 [dependencies]
 bridge-protocol = { path = "../bridge-protocol" }
 bridge-transport = { path = "../bridge-transport" }
 bridge-encoder = { path = "../bridge-encoder" }
+bridge-capture = { path = "../bridge-capture", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }

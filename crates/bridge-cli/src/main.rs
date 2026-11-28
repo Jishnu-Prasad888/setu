@@ -41,7 +41,7 @@ pub enum SourceKind {
     File,
     /// Live GStreamer test pattern with a clock overlay (feature `gstreamer`).
     Test,
-    /// ScreenCast portal → PipeWire (feature `gstreamer`; after S2).
+    /// A monitor chosen in the ScreenCast portal dialog, via PipeWire (feature `gstreamer`).
     Portal,
 }
 
@@ -75,6 +75,9 @@ pub struct StreamArgs {
     /// Stop after this many seconds (soak tests).
     #[arg(long)]
     duration_secs: Option<u64>,
+    /// `--source portal`: ignore the remembered monitor and show the picker again.
+    #[arg(long)]
+    choose_again: bool,
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -102,6 +105,34 @@ async fn main() -> Result<()> {
         Cmd::Doctor => doctor::run(),
         Cmd::DevClient { connect, seconds } => dev_client::run(connect, seconds).await,
         Cmd::Stream(args) => {
+            #[cfg(feature = "gstreamer")]
+            if args.source == SourceKind::Portal {
+                // The portal session must outlive every pipeline built on it.
+                let cap = bridge_capture::portal::open_monitor(!args.choose_again).await?;
+                if let Some((pw, ph)) = cap.size {
+                    let (w, h) = args.size;
+                    if u64::from(w) * ph as u64 != u64::from(h) * pw as u64 {
+                        tracing::warn!(
+                            "captured monitor is {pw}x{ph} but the stream is {w}x{h}; the picture will be \
+                             letterboxed. Set the virtual output's mode to {w}x{h} in COSMIC Settings → Displays"
+                        );
+                    }
+                }
+                let source = Box::new(bridge_encoder::gst::GstSource::new(
+                    bridge_encoder::gst::Capture::PipeWire {
+                        fd: cap.fd(),
+                        node: cap.node_id,
+                    },
+                    args.size.0,
+                    args.size.1,
+                    args.fps,
+                    args.bitrate_kbps,
+                    &args.encoder,
+                )?);
+                let r = host::serve(args, source).await;
+                cap.close().await;
+                return r;
+            }
             let source = make_source(&args)?;
             host::serve(args, source).await
         }
@@ -125,21 +156,16 @@ fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>
             Ok(Box::new(src))
         }
         #[cfg(feature = "gstreamer")]
-        SourceKind::Test | SourceKind::Portal => {
-            let kind = if args.source == SourceKind::Test {
-                bridge_encoder::gst::Capture::TestPattern
-            } else {
-                bridge_encoder::gst::Capture::Portal
-            };
-            Ok(Box::new(bridge_encoder::gst::GstSource::new(
-                kind,
-                w,
-                h,
-                args.fps,
-                args.bitrate_kbps,
-                &args.encoder,
-            )?))
-        }
+        SourceKind::Portal => unreachable!("handled in main"),
+        #[cfg(feature = "gstreamer")]
+        SourceKind::Test => Ok(Box::new(bridge_encoder::gst::GstSource::new(
+            bridge_encoder::gst::Capture::TestPattern,
+            w,
+            h,
+            args.fps,
+            args.bitrate_kbps,
+            &args.encoder,
+        )?)),
         #[cfg(not(feature = "gstreamer"))]
         SourceKind::Test | SourceKind::Portal => {
             anyhow::bail!("this build has no live sources; rebuild with `--features gstreamer`")
