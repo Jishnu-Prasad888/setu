@@ -61,6 +61,7 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 | `setu start is already running` | Use that terminal, or run `setu stop`. |
 | `port 7878 is already in use` | Another setu is running: `pgrep -a setu`, then `setu stop`. |
 | No screen-share window and no picture | Run `setu start --choose-again` to pick Virtual-1 again. |
+| Internet stops working when the tablet is plugged in | While it runs, setu keeps your internet on Wi-Fi or Ethernet and uses the USB link only for the tablet; it changes nothing permanently. Without setu running, USB tethering can still take over the internet; turn tethering off when you're not using Setu. On systems without NetworkManager, give the USB link a higher route metric than your Wi-Fi. |
 
 To mirror instead of extend, run `setu` with no command and pick your laptop screen.
 

@@ -54,6 +54,11 @@ pub async fn serve(
                     _ = tokio::signal::ctrl_c() => { info!("interrupted"); return Ok(()); }
                     _ = sleep_until_opt(deadline) => { info!("duration reached"); return Ok(()); }
                 };
+                if tether::keep_internet_off(&link) {
+                    // NetworkManager re-applies the link; look at it again.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
                 (SocketAddr::new(link.addr.into(), args.port), Some(link))
             }
         };
