@@ -160,6 +160,7 @@ private fun App(
     val host by controller.discovery.host.collectAsState()
     val paused by controller.paused.collectAsState()
     val lastFailure by controller.lastFailure.collectAsState()
+    val listeningOn by controller.listeningOn.collectAsState()
     val vpnActive = rememberVpnActive()
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
 
@@ -180,6 +181,7 @@ private fun App(
             host = host,
             paused = paused,
             lastFailure = lastFailure,
+            listeningOn = listeningOn,
             vpnActive = vpnActive,
             initialHost = initialHost,
             initialPort = initialPort,
@@ -201,6 +203,7 @@ private fun HomeScreen(
     host: DiscoveredHost?,
     paused: Boolean,
     lastFailure: String?,
+    listeningOn: String?,
     vpnActive: Boolean,
     initialHost: String,
     initialPort: Int,
@@ -223,7 +226,7 @@ private fun HomeScreen(
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            StatusCard(state, host, paused, lastFailure, onConnect)
+            StatusCard(state, host, paused, lastFailure, listeningOn, onConnect)
             if (vpnActive) VpnWarning()
             if (host == null) SetupSteps()
 
@@ -244,6 +247,7 @@ private fun StatusCard(
     host: DiscoveredHost?,
     paused: Boolean,
     lastFailure: String?,
+    listeningOn: String?,
     onConnect: () -> Unit,
 ) {
     val connecting = state is SessionState.Connecting
@@ -259,13 +263,14 @@ private fun StatusCard(
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val (title, detail) = when {
-                    // Retrying after a failure: say why instead of a bare "Connecting…".
-                    host != null && !paused && lastFailure != null ->
-                        "Can't reach ${host.name} — retrying" to explain(lastFailure)
                     connecting -> "Connecting…" to ((state as SessionState.Connecting).target)
                     host == null -> "Looking for your computer…" to lastFailure?.let { "Last connection: " + explain(it) }
                     paused -> "Found ${host.name}" to "Tap Connect to show its screen here."
-                    else -> "Found ${host.name}" to "Starting…"
+                    listeningOn == null ->
+                        "Found ${host.name}" to "This tablet has no address on the USB link. Is USB tethering on?"
+                    lastFailure != null ->
+                        "Waiting for ${host.name} to reconnect…" to "Last connection: " + explain(lastFailure)
+                    else -> "Found ${host.name}" to "Waiting for it to connect…"
                 }
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 if (detail != null) {

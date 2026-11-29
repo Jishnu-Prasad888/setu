@@ -1,6 +1,5 @@
 package dev.setu.client.session
 
-import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,11 +33,15 @@ class SetuController(val session: ClientSession) {
     private val _lastFailure = MutableStateFlow<String?>(null)
     val lastFailure: StateFlow<String?> = _lastFailure
 
-    private var lastAttempt = 0L
+    /** Local USB-tethering address we're waiting on, or null if not listening. */
+    private val _listeningOn = MutableStateFlow<String?>(null)
+    val listeningOn: StateFlow<String?> = _listeningOn
+
+    private val listener = TetherListener(LISTEN_PORT) { sock -> onIncoming(sock) }
     private var hostWasGone = true
     private var loop: Job? = null
 
-    /** App visible: listen for the host and keep connected. */
+    /** App visible: listen for the host and let it connect. */
     fun start() {
         discovery.start()
         if (loop?.isActive == true) return
@@ -55,6 +58,8 @@ class SetuController(val session: ClientSession) {
         loop?.cancel()
         loop = null
         discovery.stop()
+        listener.close()
+        _listeningOn.value = null
         session.disconnect("app in background")
         hostWasGone = true
     }
@@ -72,13 +77,21 @@ class SetuController(val session: ClientSession) {
 
     fun userConnect() {
         _paused.value = false
-        lastAttempt = 0
     }
 
     fun connectManually(host: String, port: Int) {
-        _paused.value = true // don't let auto-connect replace a manual target
-        lastAttempt = SystemClock.elapsedRealtime()
+        _paused.value = true // don't let an incoming connection replace a manual target
         session.connect(host, port)
+    }
+
+    private fun idle(): Boolean = session.state.value.let { it is SessionState.Idle || it is SessionState.Failed }
+
+    private fun onIncoming(sock: java.net.Socket) {
+        if (_paused.value || !idle()) {
+            runCatching { sock.close() } // busy or paused: the host retries
+            return
+        }
+        session.adopt(sock)
     }
 
     private fun tick() {
@@ -91,23 +104,21 @@ class SetuController(val session: ClientSession) {
         if (host == null) {
             // A fresh plug-in after the host vanished re-arms auto-connect.
             hostWasGone = true
+            listener.close()
+            _listeningOn.value = null
             return
         }
         if (hostWasGone) {
             hostWasGone = false
             _paused.value = false
         }
-        if (_paused.value) return
-        val st = session.state.value
-        val idle = st is SessionState.Idle || st is SessionState.Failed
-        val now = SystemClock.elapsedRealtime()
-        if (idle && now - lastAttempt >= RETRY_MS) {
-            lastAttempt = now
-            session.connect(host.address, host.port)
-        }
+        // Listen on the tethering link; the computer dials in (see TetherListener).
+        listener.ensure(host.address)
+        _listeningOn.value = listener.boundTo
     }
 
     companion object {
-        private const val RETRY_MS = 1500L
+        /** Same port the host listens on; the host dials the tablet's gateway address on it. */
+        const val LISTEN_PORT = 7878
     }
 }

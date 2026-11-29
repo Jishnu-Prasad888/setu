@@ -85,9 +85,20 @@ pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result
 
         // Serve clients until the link changes (unplug, new DHCP address).
         let mut check = tokio::time::interval(Duration::from_secs(2));
+        let peer = link.as_ref().and_then(tether::peer_of);
+        if let Some(p) = peer {
+            info!("tablet at {p}; connecting to it as soon as the Setu app is open");
+        }
         loop {
+            let dial = async {
+                match peer {
+                    Some(p) => dial_tablet(SocketAddr::new(p.into(), addr.port())).await,
+                    None => std::future::pending().await,
+                }
+            };
             let accepted = tokio::select! {
                 r = listener.accept() => r?,
+                t = dial => t,
                 _ = check.tick(), if args.listen.is_none() => {
                     if link.as_ref().is_some_and(|l| !tether::still_up(l)) {
                         info!("tablet link went away");
@@ -115,6 +126,26 @@ pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result
             }
             info!("waiting for the tablet to reconnect");
         }
+    }
+}
+
+/// Keep trying the tablet's listener (the app opens it once it hears our
+/// beacon). Refused connections are cheap and expected while the app is
+/// closed.
+async fn dial_tablet(
+    to: SocketAddr,
+) -> (
+    bridge_transport::tcp::TcpReader,
+    bridge_transport::tcp::TcpWriter,
+    bridge_transport::TransportInfo,
+) {
+    loop {
+        if let Ok(Ok(t)) =
+            tokio::time::timeout(Duration::from_secs(2), bridge_transport::tcp::connect(to)).await
+        {
+            return t;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 

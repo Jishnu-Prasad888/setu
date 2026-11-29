@@ -7,7 +7,11 @@
 //!     usb*/rndis*/enx* name) to get an IPv4 address,
 //!  2. listens on that address only (never 0.0.0.0, see SECURITY.md), and
 //!  3. broadcasts a small UDP beacon on that link's subnet once a second, so
-//!     the app can connect without typing anything.
+//!     the app knows a computer is there, and
+//!  4. dials the tablet (the link's gateway) once a second. Android sends an
+//!     app's *outgoing* connections over its default network (Wi-Fi) even
+//!     for the tethering subnet, so the app listens and the host connects;
+//!     incoming connections on the tethering link work.
 //!
 //! Beacon (UDP, port [`BEACON_PORT`]): ASCII `SETU1 <tcp-port> <hostname>`.
 //! It goes only to the tethering subnet's broadcast address.
@@ -92,6 +96,21 @@ pub async fn wait_for_tether() -> Link {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+}
+
+/// The tablet's address on the link: with Android USB tethering the tablet
+/// is the DHCP server and default gateway of this interface.
+pub fn peer_of(link: &Link) -> Option<Ipv4Addr> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "route", "show", "dev", &link.iface])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next()? == "default" && w.next()? == "via")
+            .then(|| w.next()?.parse().ok())
+            .flatten()
+    })
 }
 
 /// True while `link` still exists with the same address.

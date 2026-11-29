@@ -86,18 +86,29 @@ class ClientSession(private val display: DisplayInfo) {
     private val clock = ClockSync()
     private var job: Job? = null
 
-    fun connect(host: String, port: Int) {
+    /** Outgoing connection (manual address, e.g. over Wi-Fi). */
+    fun connect(host: String, port: Int) = start("$host:$port") {
+        Socket().apply {
+            tcpNoDelay = true
+            connect(InetSocketAddress(host, port), 3000)
+        }
+    }
+
+    /**
+     * Use a connection the host opened to us (USB tethering: Android routes
+     * the app's outgoing connections over Wi-Fi, so the host dials in).
+     */
+    fun adopt(s: Socket) = start(s.inetAddress.hostAddress ?: "host") { s.apply { tcpNoDelay = true } }
+
+    private fun start(target: String, open: () -> Socket) {
         disconnect("reconnect")
-        val target = "$host:$port"
         stats.reset()
         _snapshot.value = null
         _hasPicture.value = false
         _state.value = SessionState.Connecting(target)
         job = scope.launch {
             try {
-                val s = Socket()
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(host, port), 3000)
+                val s = open()
                 // The host sends video, or at least a keepalive frame, every
                 // 100 ms plus pongs; 4 s of silence means the link is gone.
                 s.soTimeout = 4000
