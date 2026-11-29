@@ -25,8 +25,8 @@ sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.
 Then install the binary:
 
 ```sh
-tar xzf setu-v0.1.0-linux-x86_64.tar.gz
-install -Dm755 setu-v0.1.0-linux-x86_64/setu ~/.local/bin/setu
+tar xzf setu-v0.1.1-linux-x86_64.tar.gz
+install -Dm755 setu-v0.1.1-linux-x86_64/setu ~/.local/bin/setu
 setu doctor        # checks desktop, screen sharing, encoders, USB tethering
 ```
 
@@ -35,7 +35,7 @@ setu doctor        # checks desktop, screen sharing, encoders, USB tethering
 ### On the tablet
 
 - Android 10 or newer with a hardware H.264 decoder (tested on a Samsung Galaxy Tab, SM-X610).
-- Copy `setu-v0.1.0.apk` to the tablet and open it, allowing "install unknown apps" for your file manager when asked. Or run `adb install setu-v0.1.0.apk`.
+- Copy `setu-v0.1.1.apk` to the tablet and open it, allowing "install unknown apps" for your file manager when asked. Or run `adb install setu-v0.1.1.apk`.
 - The APK is a debug-signed development build. Uninstall it before installing a build signed with a different key.
 
 ## Use it
