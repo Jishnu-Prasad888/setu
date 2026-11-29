@@ -53,7 +53,7 @@ pub fn ipv4_links() -> Vec<Link> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {
-            // "3: enx9e2d… inet 10.71.55.219/24 brd … scope global …"
+            // "3: enx… inet 192.0.2.10/24 brd … scope global …"
             let mut it = l.split_whitespace();
             let iface = it.nth(1)?.to_string();
             let cidr = it.skip_while(|t| *t != "inet").nth(1)?;
@@ -168,11 +168,11 @@ mod tests {
     fn broadcast_address() {
         let l = Link {
             iface: "x".into(),
-            addr: "10.71.55.219".parse().unwrap(),
+            addr: "192.0.2.219".parse().unwrap(),
             prefix: 24,
         };
-        assert_eq!(l.broadcast(), "10.71.55.255".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(l.broadcast(), "192.0.2.255".parse::<Ipv4Addr>().unwrap());
         let l = Link { prefix: 28, ..l };
-        assert_eq!(l.broadcast(), "10.71.55.223".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(l.broadcast(), "192.0.2.223".parse::<Ipv4Addr>().unwrap());
     }
 }

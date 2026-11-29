@@ -28,7 +28,7 @@ pub enum TransportError {
 pub struct TransportInfo {
     /// Short kind, e.g. "tcp".
     pub kind: &'static str,
-    /// Human-readable endpoint, e.g. "192.168.42.129:7878".
+    /// Human-readable endpoint, e.g. "192.0.2.10:7878".
     pub peer: String,
 }
 

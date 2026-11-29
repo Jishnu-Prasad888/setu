@@ -9,17 +9,17 @@ class HostDiscoveryTest {
     fun parsesHostBeacon() {
         // Exactly what crates/bridge-cli/src/tether.rs sends.
         assertEquals(
-            DiscoveredHost("10.71.55.219", 7878, "pop-os"),
-            HostDiscovery.parse("SETU1 7878 pop-os", "10.71.55.219"),
+            DiscoveredHost("192.0.2.10", 7878, "my-laptop"),
+            HostDiscovery.parse("SETU1 7878 my-laptop", "192.0.2.10"),
         )
-        assertEquals("computer", HostDiscovery.parse("SETU1 7878", "1.2.3.4")?.name)
+        assertEquals("computer", HostDiscovery.parse("SETU1 7878", "192.0.2.1")?.name)
     }
 
     @Test
     fun rejectsOtherTraffic() {
-        assertNull(HostDiscovery.parse("HELLO 7878 x", "1.2.3.4"))
-        assertNull(HostDiscovery.parse("SETU1 notaport x", "1.2.3.4"))
-        assertNull(HostDiscovery.parse("SETU1 70000 x", "1.2.3.4"))
-        assertNull(HostDiscovery.parse("", "1.2.3.4"))
+        assertNull(HostDiscovery.parse("HELLO 7878 x", "192.0.2.1"))
+        assertNull(HostDiscovery.parse("SETU1 notaport x", "192.0.2.1"))
+        assertNull(HostDiscovery.parse("SETU1 70000 x", "192.0.2.1"))
+        assertNull(HostDiscovery.parse("", "192.0.2.1"))
     }
 }

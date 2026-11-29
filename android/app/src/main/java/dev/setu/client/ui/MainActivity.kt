@@ -3,6 +3,7 @@ package dev.setu.client.ui
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.os.Bundle
 import android.provider.Settings
 import android.util.DisplayMetrics
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -120,7 +122,11 @@ class MainActivity : ComponentActivity() {
             c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             c.hide(WindowInsetsCompat.Type.systemBars())
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            // The computer's display modes are landscape, so show it that
+            // way on phones too (either way up, following the sensor).
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             c.show(WindowInsetsCompat.Type.systemBars())
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
@@ -130,7 +136,10 @@ class MainActivity : ComponentActivity() {
     private fun displayInfo(): DisplayInfo {
         val d = display ?: windowManager.defaultDisplay
         val m = DisplayMetrics().also { d.getRealMetrics(it) }
-        return DisplayInfo(m.widthPixels, m.heightPixels, (d.refreshRate * 1000).toInt(), m.densityDpi)
+        // Report the landscape size whatever way the device is held now:
+        // streaming is always landscape (see applyImmersive).
+        val (w, h) = maxOf(m.widthPixels, m.heightPixels) to minOf(m.widthPixels, m.heightPixels)
+        return DisplayInfo(w, h, (d.refreshRate * 1000).toInt(), m.densityDpi)
     }
 }
 
@@ -425,14 +434,25 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black).clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+        ) { controls = !controls },
+    ) {
+        // Keep the picture's shape: if the stream doesn't match this screen
+        // exactly, it is letterboxed in black instead of stretched.
+        val aspect = state.config?.takeIf { it.width > 0 && it.height > 0 }
+            ?.let { it.width.toFloat() / it.height }
+        val videoModifier = if (aspect != null) {
+            Modifier.align(Alignment.Center).aspectRatio(aspect)
+        } else {
+            Modifier.fillMaxSize()
+        }
         // The video path never touches Compose: MediaCodec renders into this
         // SurfaceView's Surface directly.
         AndroidView(
-            modifier = Modifier.fillMaxSize().clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-            ) { controls = !controls },
+            modifier = videoModifier,
             factory = { ctx ->
                 SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
