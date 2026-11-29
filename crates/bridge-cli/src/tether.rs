@@ -186,7 +186,12 @@ pub fn keep_internet_off(link: &Link) -> bool {
         .stdin(std::process::Stdio::null())
         .output();
     match res {
-        Ok(o) if o.status.success() => {
+        Ok(o)
+            if o.status.success()
+                && !default_route_metrics(&link.iface)
+                    .iter()
+                    .any(|&m| m < TETHER_ROUTE_METRIC) =>
+        {
             tracing::info!(
                 "keeping this computer's internet on its own network; {} is used only for Setu",
                 link.iface
@@ -195,6 +200,7 @@ pub fn keep_internet_off(link: &Link) -> bool {
         }
         other => {
             let why = match other {
+                Ok(o) if o.status.success() => "the route did not change".to_string(),
                 Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
                 Err(e) => e.to_string(),
             };
