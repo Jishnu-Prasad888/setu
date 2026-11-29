@@ -32,4 +32,5 @@ Known issues and small improvements deferred from finished milestones. Each item
   - Report it upstream to cosmic-comp: render outputs on GPU-less DRM devices with the primary GPU and copy, instead of llvmpipe. Also report the vkms PRIME import failure on kernel 7.2.
   - Try EVDI, which accepts PRIME imports. It needs DKMS and Secure Boot MOK enrolment, so the user must approve it.
   - Lower resolution helps only a little.
+  - Mirror mode (`setu`, capturing the GPU-driven laptop screen) is not affected: the user saw smooth video at around 45 fps on the same machine and tablet. Use it when motion matters until extend is fixed.
 

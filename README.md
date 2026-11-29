@@ -73,7 +73,7 @@ To mirror instead of extend, run `setu` with no command and pick your laptop scr
 | Screen capture (ScreenCast portal → PipeWire) | Working; screen choice remembered |
 | H.264 encode (VA-API / NVENC / openh264, picked at runtime) | Working; 1080p60 at ~3.5 ms encode |
 | Android decode (MediaCodec → SurfaceView) | Working; 30-min 1080p60 soak with 0 drops ([results](tests/performance/results/)) |
-| Extend via virtual output (vkms) | `setu start` / `setu stop` on COSMIC; see [S1](docs/spikes/S1-vkms-cosmic.md) |
+| Extend via virtual output (vkms) | `setu start` / `setu stop` on COSMIC; see [S1](docs/spikes/S1-vkms-cosmic.md). Limited to ~20–30 fps: COSMIC draws the virtual screen in software ([details](docs/FOLLOWUPS.md)). Mirror mode (`setu`) runs at ~45 fps. |
 | Pairing / authentication | Not yet: listens on the USB link only ([SECURITY](docs/SECURITY.md)) |
 
 Known issues and deferred work: [docs/FOLLOWUPS.md](docs/FOLLOWUPS.md).
