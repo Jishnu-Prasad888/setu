@@ -4,12 +4,14 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -21,6 +23,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -244,6 +247,8 @@ private fun HomeScreen(
                     Text(if (manualOpen) "Hide manual connection" else "Connect by address…")
                 }
                 TextButton(onClick = onDiagnostics) { Text("Diagnostics") }
+                val ctx = LocalContext.current
+                TextButton(onClick = { openUrl(ctx, HELP_URL) }) { Text("Help") }
             }
             AnimatedVisibility(manualOpen) { ManualConnect(initialHost, initialPort, onManual) }
         }
@@ -284,6 +289,13 @@ private fun StatusCard(
                 Text(title, style = MaterialTheme.typography.titleMedium)
                 if (detail != null) {
                     Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (lastFailure != null && !connecting) {
+                    val ctx = LocalContext.current
+                    TextButton(
+                        onClick = { openUrl(ctx, TROUBLESHOOTING_URL) },
+                        contentPadding = PaddingValues(0.dp),
+                    ) { Text("Troubleshooting guide") }
                 }
             }
             if (host != null && paused && !connecting) Button(onClick = onConnect) { Text("Connect") }
@@ -349,7 +361,7 @@ private fun SetupSteps() {
         Step(2, "Turn on USB tethering on this tablet.") {
             FilledTonalButton(onClick = { openTetherSettings(ctx) }) { Text("Open tethering settings") }
         }
-        Step(3, "On the computer, run setu.")
+        Step(3, "On the computer, run: setu start")
         Text(
             "This screen connects by itself as soon as the computer is found.",
             style = MaterialTheme.typography.bodySmall,
@@ -372,6 +384,18 @@ private fun Step(n: Int, text: String, action: (@Composable () -> Unit)? = null)
             action?.invoke()
         }
     }
+}
+
+/** The README on GitHub: install, use and troubleshooting. */
+private const val HELP_URL = "https://github.com/Jishnu-Prasad888/setu#readme"
+private const val TROUBLESHOOTING_URL = "https://github.com/Jishnu-Prasad888/setu#troubleshooting"
+
+/** Opens [url] in the browser. Over USB tethering alone there may be no
+ *  internet; the browser then says so itself. */
+private fun openUrl(ctx: Context, url: String) {
+    runCatching {
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }.onFailure { Toast.makeText(ctx, "No browser found. Help is at $url", Toast.LENGTH_LONG).show() }
 }
 
 /** USB tethering lives on different screens per vendor; try the specific one first. */
