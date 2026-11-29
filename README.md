@@ -46,9 +46,9 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 ```
 
 `setu start` walks you through it:
-1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your laptop screen at 1920×1200. Use `--side left` for the other side.
+1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your screens; use `--side left` for the other side. When a phone or tablet connects, the screen switches to the mode that best matches the device's shape and resolution, up to about 1920×1200 for smooth 60 fps. `--size WxH` sets a fixed size instead.
 2. It asks you to pick **Virtual-1** in COSMIC's screen-share window. The choice is remembered, and picking a different screen asks again.
-3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The app finds the computer and connects by itself, with no address to type.
+3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The computer finds the device on the USB link and connects to it, with no address to type. This works whether or not the device is also on Wi-Fi.
 
 `setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0, without asking for the password again. If `setu` is killed or crashes, the tablet screen is removed anyway. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
 
@@ -56,7 +56,7 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 
 | Symptom | Fix |
 |---|---|
-| App says *Can't reach … — retrying*, or *A VPN is on* | A VPN on the tablet (Tailscale, WireGuard, …) is routing the connection away from the USB cable. Turn it off, or exclude Setu in the VPN's split-tunneling settings. |
+| App stays on *Found … — waiting for it to connect* | Make sure `setu start` (or `setu`) is running on the computer, then check its output. If the app also shows *A VPN is on*, turn the VPN off or exclude Setu from it. |
 | App keeps *Looking for your computer…* | Check that USB tethering is on and `setu start` is running; `setu doctor` lists the tethering link. |
 | `setu start is already running` | Use that terminal, or run `setu stop`. |
 | `port 7878 is already in use` | Another setu is running: `pgrep -a setu`, then `setu stop`. |

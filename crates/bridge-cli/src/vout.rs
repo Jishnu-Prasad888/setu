@@ -24,6 +24,15 @@ pub enum Side {
     Left,
 }
 
+impl Side {
+    pub fn name(self) -> &'static str {
+        match self {
+            Side::Right => "right",
+            Side::Left => "left",
+        }
+    }
+}
+
 /// True if our vkms device exists (readable without root).
 pub fn device_exists() -> bool {
     std::path::Path::new(DEVICE).exists()
@@ -70,6 +79,8 @@ pub struct Hold {
     child: Child,
     to: Option<ChildStdin>,
     from: BufReader<ChildStdout>,
+    /// Physical outputs' positions before we added ours.
+    layout: Vec<(String, i32, i32)>,
 }
 
 impl Hold {
@@ -82,7 +93,12 @@ impl Hold {
             .context("starting sudo/pkexec")?;
         let to = child.stdin.take();
         let from = BufReader::new(child.stdout.take().context("helper stdout")?);
-        let mut h = Hold { child, to, from };
+        let mut h = Hold {
+            child,
+            to,
+            from,
+            layout: vec![],
+        };
         h.expect("READY")
             .context("could not create the tablet display (password refused?)")?;
         Ok(h)
@@ -109,11 +125,12 @@ impl Hold {
     }
 
     /// Remove the display (no password: the helper already runs as root)
-    /// and put the laptop screen back at 0,0.
+    /// and put the other screens back where they were.
     pub fn release(mut self) -> Result<()> {
         drop(self.to.take());
         let _ = self.child.wait();
-        restore_primary()
+        std::thread::sleep(Duration::from_millis(500));
+        restore_layout(&self.layout)
     }
 }
 
@@ -134,10 +151,23 @@ fn wait_for_virtual(timeout: Duration) -> Result<Option<Output>> {
     }
 }
 
-/// Create the virtual display (or adopt a leftover one) and place it at
-/// `w`x`h` beside the laptop screen.
+/// Physical (non-virtual) enabled outputs.
+fn physical() -> Result<Vec<Output>> {
+    Ok(cosmic::list()?
+        .into_iter()
+        .filter(|o| o.enabled && !o.is_virtual())
+        .collect())
+}
+
+/// Create the virtual display (or adopt a leftover one) at `w`x`h` beside
+/// the existing screens. The returned [`Hold`] removes it again.
 pub fn bring_up(w: u32, h: u32, side: Side) -> Result<(Hold, Output)> {
+    let layout: Vec<_> = physical()?
+        .into_iter()
+        .map(|o| (o.name, o.x, o.y))
+        .collect();
     let mut hold = Hold::acquire()?;
+    hold.layout = layout;
     let mut out = wait_for_virtual(Duration::from_secs(8))?;
     if out.is_none() {
         // cosmic-comp occasionally misses the hotplug (S1); re-plug once.
@@ -147,48 +177,139 @@ pub fn bring_up(w: u32, h: u32, side: Side) -> Result<(Hold, Output)> {
     let virt = out.context(
         "the compositor did not pick up the tablet display; try `setu stop` and `setu start` again",
     )?;
-
-    let primary = cosmic::list()?
-        .into_iter()
-        .filter(|o| o.enabled && !o.is_virtual())
-        .min_by_key(|o| (o.x, o.y))
-        .context("no laptop/monitor output found")?;
-    let (pw, _) = primary.logical_size().unwrap_or((1920, 1080));
-    let (x, y) = match side {
-        Side::Right => (primary.x + pw, primary.y),
-        Side::Left => (primary.x - w as i32, primary.y),
-    };
     if !virt.enabled {
         let _ = Command::new("cosmic-randr")
             .args(["enable", &virt.name])
             .status();
     }
-    cosmic::set_mode(&virt, w, h, x, y)?;
-    if side == Side::Left {
-        // Keep the laptop screen's origin where it was.
-        let _ = cosmic::set_position(&primary.name, primary.x, primary.y);
-    }
-    // Let the compositor apply the layout before reading it back.
-    std::thread::sleep(Duration::from_millis(500));
+    apply(&virt, w, h, side)?;
     let virt = find_virtual()?.unwrap_or(virt);
     Ok((hold, virt))
 }
 
-/// Remove a leftover display (asks for the password) and restore the layout.
+/// Set the virtual display to `w`x`h` and place it at the right edge of the
+/// rightmost screen (or left of the leftmost one), top-aligned with it.
+pub fn apply(virt: &Output, w: u32, h: u32, side: Side) -> Result<()> {
+    let screens = physical()?;
+    let edge = |o: &Output| o.x + o.logical_size().map_or(0, |s| s.0);
+    let (x, y) = match side {
+        Side::Right => screens
+            .iter()
+            .max_by_key(|o| edge(o))
+            .map_or((0, 0), |o| (edge(o), o.y)),
+        Side::Left => screens
+            .iter()
+            .min_by_key(|o| o.x)
+            .map_or((0, 0), |o| (o.x - w as i32, o.y)),
+    };
+    cosmic::set_mode(virt, w, h, x, y)?;
+    // Let the compositor (and the PipeWire stream) pick up the new mode.
+    std::thread::sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+/// Pixel budget when fitting automatically (about 1920x1200): sharp on
+/// phones and tablets while keeping 60 fps encode/decode comfortably fast.
+/// `--size` overrides it.
+pub const AUTO_MAX_PIXELS: u64 = 2_400_000;
+
+/// Largest mode of `modes` whose shape best matches a `dw`x`dh` screen,
+/// no bigger than that screen or `max_pixels`.
+pub fn best_mode(
+    modes: &[(u32, u32, u32)],
+    dw: u32,
+    dh: u32,
+    max_pixels: u64,
+) -> Option<(u32, u32)> {
+    let target = (f64::from(dw) / f64::from(dh)).ln();
+    let mut sizes: Vec<(u32, u32)> = modes.iter().map(|m| (m.0, m.1)).collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    let within_budget = |&(w, h): &(u32, u32)| u64::from(w) * u64::from(h) <= max_pixels;
+    let mut cands: Vec<_> = sizes
+        .iter()
+        .copied()
+        .filter(within_budget)
+        .filter(|&(w, h)| w <= dw && h <= dh)
+        .collect();
+    if cands.is_empty() {
+        // e.g. a portrait phone and only landscape modes: match shape only.
+        cands = sizes.into_iter().filter(within_budget).collect();
+    }
+    // Shape first (in 1% steps of aspect ratio), then the largest.
+    cands.into_iter().min_by_key(|&(w, h)| {
+        let err = ((f64::from(w) / f64::from(h)).ln() - target).abs();
+        (
+            (err * 100.0).round() as u64,
+            std::cmp::Reverse(u64::from(w) * u64::from(h)),
+        )
+    })
+}
+
+/// Remove a leftover display (asks for the password); the screens are then
+/// shifted back so the layout starts at 0,0.
 pub fn tear_down() -> Result<()> {
     if device_exists() {
         helper("down")?;
+        std::thread::sleep(Duration::from_millis(500));
     }
-    restore_primary()
+    restore_layout(&[])
 }
 
-fn restore_primary() -> Result<()> {
-    std::thread::sleep(Duration::from_millis(500));
-    if let Ok(outs) = cosmic::list()
-        && let Some(p) = outs.iter().find(|o| o.enabled && !o.is_virtual())
-        && (p.x, p.y) != (0, 0)
-    {
-        cosmic::set_position(&p.name, 0, 0)?;
+/// Put the physical screens back at their saved positions; without a saved
+/// layout, shift them so the top-left corner is 0,0 again.
+fn restore_layout(saved: &[(String, i32, i32)]) -> Result<()> {
+    let now = physical()?;
+    let target: Vec<(String, i32, i32)> = if saved.is_empty() {
+        let (mx, my) = (
+            now.iter().map(|o| o.x).min().unwrap_or(0),
+            now.iter().map(|o| o.y).min().unwrap_or(0),
+        );
+        now.iter()
+            .map(|o| (o.name.clone(), o.x - mx, o.y - my))
+            .collect()
+    } else {
+        saved.to_vec()
+    };
+    for (name, x, y) in target {
+        if now.iter().any(|o| o.name == name && (o.x, o.y) != (x, y)) {
+            cosmic::set_position(&name, x, y)?;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The usual no-EDID vkms list (subset), refresh in mHz.
+    const MODES: &[(u32, u32, u32)] = &[
+        (4096, 2160, 60000),
+        (2560, 1600, 59987),
+        (1920, 1440, 60000),
+        (1920, 1200, 59950),
+        (1920, 1080, 60000),
+        (1680, 1050, 59954),
+        (1600, 1200, 60000),
+        (1280, 800, 59910),
+        (1280, 720, 60000),
+        (1024, 768, 60000),
+    ];
+
+    #[test]
+    fn fits_screen_shape_within_budget() {
+        let b = AUTO_MAX_PIXELS;
+        assert_eq!(best_mode(MODES, 2560, 1600, b), Some((1920, 1200))); // 16:10 tablet
+        assert_eq!(best_mode(MODES, 2560, 1600, 5_000_000), Some((2560, 1600)));
+        assert_eq!(best_mode(MODES, 1920, 1080, b), Some((1920, 1080))); // 16:9
+        assert_eq!(best_mode(MODES, 2048, 1536, b), Some((1600, 1200))); // 4:3
+        assert_eq!(best_mode(MODES, 1280, 800, b), Some((1280, 800))); // never above the screen
+    }
+
+    #[test]
+    fn portrait_screen_still_gets_a_mode() {
+        // Only landscape modes exist; fall back to the closest shape.
+        assert!(best_mode(MODES, 1080, 2400, AUTO_MAX_PIXELS).is_some());
+    }
 }

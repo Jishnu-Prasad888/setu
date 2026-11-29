@@ -25,7 +25,16 @@ const VIDEO_QUEUE_DEPTH: usize = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_SILENCE: Duration = Duration::from_secs(3);
 
-pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result<()> {
+/// Chooses the stream size for a client's screen (width, height), e.g. by
+/// switching the virtual display to its best matching mode. `None` keeps
+/// the current size.
+pub type Fit = dyn Fn(u32, u32) -> Option<(u32, u32)> + Send + Sync;
+
+pub async fn serve(
+    args: StreamArgs,
+    mut source: Box<dyn VideoSource>,
+    fit: Option<&Fit>,
+) -> Result<()> {
     let deadline = args
         .duration_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
@@ -110,8 +119,8 @@ pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result
                 _ = sleep_until_opt(deadline) => { info!("duration reached"); return Ok(()); }
             };
             let (reader, writer, tinfo) = accepted;
-            info!(peer = %tinfo.peer, "tablet connected");
-            match run_session(&args, source.as_mut(), reader, writer, deadline).await {
+            tracing::debug!(peer = %tinfo.peer, "connection");
+            match run_session(&args, source.as_mut(), fit, reader, writer, deadline).await {
                 Ok(End::Interrupted) => return Ok(()),
                 Ok(End::Deadline) => {
                     info!("duration reached");
@@ -173,6 +182,7 @@ enum End {
 async fn run_session(
     args: &StreamArgs,
     source: &mut dyn VideoSource,
+    fit: Option<&Fit>,
     mut reader: TcpReader,
     mut writer: TcpWriter,
     deadline: Option<Instant>,
@@ -181,9 +191,19 @@ async fn run_session(
     let (hello, caps) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_handshake(&mut reader))
         .await
         .map_err(|_| anyhow!("handshake timed out"))??;
-    info!(device = %hello.device_id, software = %hello.software, "client hello");
+    info!("{} connected", hello.device_id);
+    tracing::debug!(software = %hello.software, "client hello");
     log_caps(&caps);
 
+    if let Some(fit) = fit
+        && caps.display_width > 0
+        && caps.display_height > 0
+        && let Some((w, h)) = fit(caps.display_width, caps.display_height)
+        && (w, h) != (source.info().width, source.info().height)
+        && source.set_size(w, h)
+    {
+        info!("streaming at {w}x{h} to match the tablet's screen");
+    }
     let si = source.info();
     check_against_caps(&si, &caps);
     let ctrl_seq = Arc::new(AtomicU32::new(0));
@@ -212,7 +232,7 @@ async fn run_session(
             encoder: si.encoder.clone(),
         })))
         .await?;
-    info!(?si, "video config sent");
+    tracing::debug!(?si, "video config sent");
 
     // ---- video pump ------------------------------------------------------
     let queue = Arc::new(VideoQueue::new(VIDEO_QUEUE_DEPTH));
@@ -334,6 +354,7 @@ async fn run_session(
         None => None,
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut reports: u64 = 0;
     tick.tick().await;
     let mut reader_task = reader_task;
     let mut writer_task = writer_task;
@@ -352,7 +373,14 @@ async fn run_session(
             _ = tokio::signal::ctrl_c() => break End::Interrupted,
             _ = tick.tick() => {
                 let line = metrics.report(&queue, client_stats.lock().unwrap().as_ref(), &source_info_json(&si));
-                info!(target: "setu::metrics", "{}", summary(&line));
+                // Every second in debug logs; a summary every 10 s otherwise
+                // (--metrics has the full per-second data).
+                reports += 1;
+                if reports.is_multiple_of(10) {
+                    info!(target: "setu::metrics", "{}", summary(&line));
+                } else {
+                    tracing::debug!(target: "setu::metrics", "{}", summary(&line));
+                }
                 if let Some(f) = metrics_file.as_mut() {
                     writeln!(f, "{line}")?;
                 }
@@ -413,7 +441,7 @@ async fn read_handshake(r: &mut TcpReader) -> Result<(Hello, ClientCapabilities)
 }
 
 fn log_caps(c: &ClientCapabilities) {
-    info!(
+    tracing::debug!(
         "client display {}x{} @ {:.2} Hz, {} dpi",
         c.display_width,
         c.display_height,
@@ -421,9 +449,13 @@ fn log_caps(c: &ClientCapabilities) {
         c.density_dpi
     );
     for d in &c.decoders {
-        info!(
+        tracing::debug!(
             "  decoder {} hw={} low_latency={} max={}x{}",
-            d.name, d.hardware, d.low_latency, d.max_width, d.max_height
+            d.name,
+            d.hardware,
+            d.low_latency,
+            d.max_width,
+            d.max_height
         );
     }
 }

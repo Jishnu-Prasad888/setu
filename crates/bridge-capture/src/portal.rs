@@ -79,7 +79,7 @@ pub async fn open_monitor(reuse_token: bool) -> Result<PortalCapture, CaptureErr
         )
         .await
         .map_err(perr)?;
-    tracing::info!(
+    tracing::debug!(
         restoring = token.is_some(),
         "waiting for the screen-share choice"
     );
@@ -111,7 +111,7 @@ pub async fn open_monitor(reuse_token: bool) -> Result<PortalCapture, CaptureErr
         .open_pipe_wire_remote(&session, Default::default())
         .await
         .map_err(perr)?;
-    tracing::info!(
+    tracing::debug!(
         node = stream.pipe_wire_node_id(),
         size = ?stream.size(),
         position = ?stream.position(),

@@ -105,11 +105,24 @@ pub fn peer_of(link: &Link) -> Option<Ipv4Addr> {
         .args(["-4", "route", "show", "dev", &link.iface])
         .output()
         .ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+    let via = String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
         let mut w = l.split_whitespace();
         (w.next()? == "default" && w.next()? == "via")
             .then(|| w.next()?.parse().ok())
             .flatten()
+    });
+    // No default route on the link (e.g. the DHCP client skipped it): use
+    // the only other machine we've talked to on it.
+    via.or_else(|| {
+        let out = std::process::Command::new("ip")
+            .args(["-4", "neigh", "show", "dev", &link.iface])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.contains("FAILED"))
+            .find_map(|l| l.split_whitespace().next()?.parse().ok())
+            .filter(|ip| *ip != link.addr)
     })
 }
 

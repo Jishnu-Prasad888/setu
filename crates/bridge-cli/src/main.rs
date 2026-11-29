@@ -81,7 +81,7 @@ pub struct StreamArgs {
     /// H.264 Annex-B file for `--source file`.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Stream size, WIDTHxHEIGHT [default: 1920x1080; `start`: 1920x1200, the tablet's 16:10].
+    /// Stream size, WIDTHxHEIGHT [default: 1920x1080; `start`: fit the connected device's screen].
     #[arg(long, value_parser = parse_size)]
     size: Option<(u32, u32)>,
     #[arg(long, default_value_t = 60)]
@@ -125,12 +125,24 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
     let cli = Cli::parse();
+    let filter =
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    #[cfg(feature = "gstreamer")]
+    let guided = matches!(cli.cmd, Some(Cmd::Start(_)));
+    #[cfg(not(feature = "gstreamer"))]
+    let guided = false;
+    if guided {
+        // `setu start` talks to people: plain messages, no timestamps/targets.
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .without_time()
+            .with_target(false)
+            .with_level(false)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
     match cli.cmd.unwrap_or(Cmd::Stream(cli.stream)) {
         Cmd::Doctor => doctor::run(),
         #[cfg(feature = "gstreamer")]
@@ -167,12 +179,12 @@ async fn main() -> Result<()> {
                     args.bitrate_kbps,
                     &args.encoder,
                 )?);
-                let r = host::serve(args, source).await;
+                let r = host::serve(args, source, None).await;
                 cap.close().await;
                 return r;
             }
             let source = make_source(&args)?;
-            host::serve(args, source).await
+            host::serve(args, source, None).await
         }
     }
 }

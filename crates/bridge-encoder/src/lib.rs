@@ -65,6 +65,11 @@ pub trait VideoSource: Send {
     /// callable from any thread (including from inside the sink).
     fn keyframe_handle(&self) -> KeyframeHandle;
     fn stop(&mut self);
+    /// Change the output size for the next `start`. Returns false if this
+    /// source has a fixed size (e.g. a pre-encoded file).
+    fn set_size(&mut self, _width: u32, _height: u32) -> bool {
+        false
+    }
 }
 
 /// CLOCK_MONOTONIC in microseconds.

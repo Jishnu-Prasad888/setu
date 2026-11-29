@@ -27,21 +27,34 @@ pub struct StartArgs {
 }
 
 pub async fn run(mut a: StartArgs) -> Result<()> {
-    a.stream.size.get_or_insert((1920, 1200));
+    // Without --size, start at a common 16:9 mode and switch to the best
+    // match for each device's screen when it connects.
+    let auto_size = a.stream.size.is_none();
+    a.stream.size.get_or_insert((1920, 1080));
     a.stream.source = Some(crate::SourceKind::Portal);
     if let Some(pid) = crate::running_start_pids().first() {
         bail!("setu start is already running (pid {pid}). Use that one, or run `setu stop` first.");
     }
     let (w, h) = a.stream.size();
     let side = a.side;
-    println!("Setu: adding the tablet as a second screen ({w}x{h}, {side:?} of this one).");
+    if auto_size {
+        println!(
+            "Setu: adding the tablet as a second screen, {} of your screens.",
+            side.name()
+        );
+    } else {
+        println!(
+            "Setu: adding the tablet as a second screen ({w}x{h}), {} of your screens.",
+            side.name()
+        );
+    }
     println!("  Creating a screen needs admin rights; you may be asked for your password once.");
     let (hold, virt) = tokio::task::spawn_blocking(move || vout::bring_up(w, h, side)).await??;
     println!("  ✓ {} is ready.", virt.name);
 
     let mut term = signal(SignalKind::terminate())?;
     let outcome = tokio::select! {
-        r = session(&a, &virt) => r,
+        r = session(&a, &virt, auto_size) => r,
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };
@@ -52,7 +65,8 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
     outcome
 }
 
-async fn session(a: &StartArgs, virt: &Output) -> Result<()> {
+async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
+    let side_name = a.side.name();
     let (w, h) = a.stream.size();
     let side = a.side;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -74,19 +88,27 @@ async fn session(a: &StartArgs, virt: &Output) -> Result<()> {
     println!();
     println!("Now on the tablet:");
     println!("  1. Connect it to this computer with the USB cable.");
-    println!("  2. Turn on USB tethering (Settings → Connections → Mobile Hotspot and Tethering).");
+    println!("  2. Turn on USB tethering in its settings (usually Network or Connections →");
+    println!("     Hotspot & tethering; the Setu app has a button that opens it).");
     println!("  3. Open the Setu app. It connects by itself.");
     println!();
-    println!(
-        "Move the mouse off the {} edge of this screen to reach the tablet.",
-        match side {
-            Side::Right => "right",
-            Side::Left => "left",
-        }
-    );
+    println!("Move the mouse off the {side_name} edge of your screens to reach the tablet.");
     println!("Press Ctrl+C here (or run `setu stop`) to finish and remove the tablet screen.\n");
 
-    let r = host::serve(a.stream.clone(), source).await;
+    // Match the virtual display to each device's screen as it connects.
+    let fit_virt = virt.clone();
+    let fit = move |dw: u32, dh: u32| -> Option<(u32, u32)> {
+        let (w, h) = vout::best_mode(&fit_virt.modes, dw, dh, vout::AUTO_MAX_PIXELS)?;
+        match vout::apply(&fit_virt, w, h, side) {
+            Ok(()) => Some((w, h)),
+            Err(e) => {
+                tracing::warn!("could not resize the tablet screen: {e:#}");
+                None
+            }
+        }
+    };
+    let fit_ref: Option<&host::Fit> = if auto_size { Some(&fit) } else { None };
+    let r = host::serve(a.stream.clone(), source, fit_ref).await;
     cap.close().await;
     r
 }

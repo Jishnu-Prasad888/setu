@@ -192,11 +192,11 @@ pub fn select_encoder(
         let frag = encoder_fragment(c, fps, kbps);
         match trial_encode(&frag, w, h, fps) {
             Ok(()) => {
-                info!(encoder = c.element, "trial encode ok");
+                info!("using the {} H.264 encoder", c.element);
                 return Ok(frag);
             }
             Err(e) => {
-                warn!(encoder = c.element, "trial encode failed: {e}");
+                tracing::debug!(encoder = c.element, "skipping encoder: {e}");
                 tried.push(format!("{}: {e}", c.element));
             }
         }
@@ -302,6 +302,13 @@ impl VideoSource for GstSource {
         self.info.clone()
     }
 
+    fn set_size(&mut self, width: u32, height: u32) -> bool {
+        // The encoder fragment is size-independent; capture caps follow info.
+        self.info.width = width;
+        self.info.height = height;
+        true
+    }
+
     fn start(&mut self, sink: AuSink) -> Result<(), SourceError> {
         let perr = |e: &dyn std::fmt::Display| SourceError::Pipeline(e.to_string());
         let desc = format!(
@@ -311,7 +318,7 @@ impl VideoSource for GstSource {
             self.capture_fragment(),
             self.encoder_fragment
         );
-        info!(pipeline = %desc, "starting");
+        tracing::debug!(pipeline = %desc, "starting");
         let pipeline = gst::parse::launch(&desc)
             .map_err(|e| perr(&e))?
             .downcast::<gst::Pipeline>()
