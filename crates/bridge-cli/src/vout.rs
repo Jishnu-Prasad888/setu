@@ -4,13 +4,15 @@
 //! The helper (scripts/setu-vkms.sh) is compiled into the binary and run
 //! with `sudo` (terminal) or `pkexec` (no terminal). It only touches
 //! configfs and the in-tree vkms module; nothing persists across a reboot.
+//! `setu start` keeps it running in `hold` mode, so cleanup needs no second
+//! password and still happens if setu crashes.
 
 #![cfg_attr(not(feature = "gstreamer"), allow(dead_code))]
 
 use crate::cosmic::{self, Output};
 use anyhow::{Context, Result, bail};
-use std::io::{IsTerminal, Write};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const HELPER: &str = include_str!("../../../scripts/setu-vkms.sh");
@@ -27,34 +29,31 @@ pub fn device_exists() -> bool {
     std::path::Path::new(DEVICE).exists()
 }
 
-fn helper(action: &str) -> Result<()> {
-    let mut cmd = if std::io::stdin().is_terminal() {
+/// `sudo` in a terminal, `pkexec` otherwise. The script travels as an
+/// argument (`bash -c`), which leaves the helper's stdin free.
+fn root_command(action: &str) -> Command {
+    let mut c = if std::io::stdin().is_terminal() {
         let mut c = Command::new("sudo");
-        c.args([
-            "--prompt=[setu] password for %u (to add/remove the tablet display): ",
-            "bash",
-            "-s",
-            "--",
-            action,
-        ]);
+        c.arg("--prompt=[setu] password for %u (to add the tablet display): ")
+            .arg("bash");
         c
     } else {
         let mut c = Command::new("pkexec");
-        c.args(["/usr/bin/bash", "-s", "--", action]);
+        c.arg("/usr/bin/bash");
         c
     };
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+    c.args(["-c", HELPER, "setu-vkms", action]);
+    c
+}
+
+/// One-shot helper action (used by `setu stop` for a leftover display).
+fn helper(action: &str) -> Result<()> {
+    let out = root_command(action)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .context("starting sudo/pkexec")?;
-    child
-        .stdin
-        .take()
-        .context("helper stdin")?
-        .write_all(HELPER.as_bytes())?;
-    let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!(
             "could not {action} the tablet display: {}",
@@ -62,6 +61,60 @@ fn helper(action: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The root helper in `hold` mode: it created the display and removes it as
+/// soon as its stdin closes, i.e. when this handle is released or setu
+/// exits in any way. One password prompt per `setu start`.
+pub struct Hold {
+    child: Child,
+    to: Option<ChildStdin>,
+    from: BufReader<ChildStdout>,
+}
+
+impl Hold {
+    pub fn acquire() -> Result<Self> {
+        let mut child = root_command("hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("starting sudo/pkexec")?;
+        let to = child.stdin.take();
+        let from = BufReader::new(child.stdout.take().context("helper stdout")?);
+        let mut h = Hold { child, to, from };
+        h.expect("READY")
+            .context("could not create the tablet display (password refused?)")?;
+        Ok(h)
+    }
+
+    fn expect(&mut self, word: &str) -> Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self.from.read_line(&mut line)? == 0 {
+                bail!("the display helper exited");
+            }
+            if line.trim() == word {
+                return Ok(());
+            }
+        }
+    }
+
+    fn replug(&mut self) -> Result<()> {
+        let to = self.to.as_mut().context("helper closed")?;
+        to.write_all(b"replug\n")?;
+        to.flush()?;
+        self.expect("DONE")
+    }
+
+    /// Remove the display (no password: the helper already runs as root)
+    /// and put the laptop screen back at 0,0.
+    pub fn release(mut self) -> Result<()> {
+        drop(self.to.take());
+        let _ = self.child.wait();
+        restore_primary()
+    }
 }
 
 fn find_virtual() -> Result<Option<Output>> {
@@ -81,16 +134,14 @@ fn wait_for_virtual(timeout: Duration) -> Result<Option<Output>> {
     }
 }
 
-/// Create the virtual display if needed, and place it at `w`x`h` beside the
-/// laptop screen. Returns the configured output.
-pub fn bring_up(w: u32, h: u32, side: Side) -> Result<Output> {
-    if !device_exists() {
-        helper("up")?;
-    }
+/// Create the virtual display (or adopt a leftover one) and place it at
+/// `w`x`h` beside the laptop screen.
+pub fn bring_up(w: u32, h: u32, side: Side) -> Result<(Hold, Output)> {
+    let mut hold = Hold::acquire()?;
     let mut out = wait_for_virtual(Duration::from_secs(8))?;
     if out.is_none() {
         // cosmic-comp occasionally misses the hotplug (S1); re-plug once.
-        helper("replug")?;
+        hold.replug()?;
         out = wait_for_virtual(Duration::from_secs(8))?;
     }
     let virt = out.context(
@@ -119,14 +170,19 @@ pub fn bring_up(w: u32, h: u32, side: Side) -> Result<Output> {
     }
     // Let the compositor apply the layout before reading it back.
     std::thread::sleep(Duration::from_millis(500));
-    Ok(find_virtual()?.unwrap_or(virt))
+    let virt = find_virtual()?.unwrap_or(virt);
+    Ok((hold, virt))
 }
 
-/// Remove the virtual display and put the laptop screen back at 0,0.
+/// Remove a leftover display (asks for the password) and restore the layout.
 pub fn tear_down() -> Result<()> {
     if device_exists() {
         helper("down")?;
     }
+    restore_primary()
+}
+
+fn restore_primary() -> Result<()> {
     std::thread::sleep(Duration::from_millis(500));
     if let Ok(outs) = cosmic::list()
         && let Some(p) = outs.iter().find(|o| o.enabled && !o.is_virtual())

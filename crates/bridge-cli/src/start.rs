@@ -26,49 +26,37 @@ pub struct StartArgs {
     stream: StreamArgs,
 }
 
-enum Ended {
-    /// Ctrl+C or normal end: this process cleans up.
-    Here,
-    /// `setu stop` sent SIGTERM; it removes the display in its own terminal.
-    ByStop,
-}
-
 pub async fn run(mut a: StartArgs) -> Result<()> {
     a.stream.size.get_or_insert((1920, 1200));
     a.stream.source = Some(crate::SourceKind::Portal);
-    let _ = std::fs::write(crate::pid_file(), std::process::id().to_string());
-
-    let mut term = signal(SignalKind::terminate())?;
-    let outcome = tokio::select! {
-        r = session(&a) => r.map(|()| Ended::Here),
-        _ = tokio::signal::ctrl_c() => Ok(Ended::Here),
-        _ = term.recv() => Ok(Ended::ByStop),
-    };
-    let _ = std::fs::remove_file(crate::pid_file());
-
-    if matches!(outcome, Ok(Ended::ByStop)) {
-        return Ok(());
+    if let Some(pid) = crate::running_start_pids().first() {
+        bail!("setu start is already running (pid {pid}). Use that one, or run `setu stop` first.");
     }
-    if vout::device_exists() {
-        println!("\nRemoving the tablet screen…");
-        tokio::task::spawn_blocking(vout::tear_down).await??;
-        println!("Done: your laptop screen is back to normal.");
-    }
-    outcome.map(|_| ())
-}
-
-async fn session(a: &StartArgs) -> Result<()> {
     let (w, h) = a.stream.size();
     let side = a.side;
     println!("Setu: adding the tablet as a second screen ({w}x{h}, {side:?} of this one).");
-    if !vout::device_exists() {
-        println!("  You may be asked for your password: creating a screen needs admin rights.");
-    }
-    let virt = tokio::task::spawn_blocking(move || vout::bring_up(w, h, side)).await??;
+    println!("  Creating a screen needs admin rights; you may be asked for your password once.");
+    let (hold, virt) = tokio::task::spawn_blocking(move || vout::bring_up(w, h, side)).await??;
     println!("  ✓ {} is ready.", virt.name);
 
+    let mut term = signal(SignalKind::terminate())?;
+    let outcome = tokio::select! {
+        r = session(&a, &virt) => r,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+        _ = term.recv() => Ok(()),
+    };
+
+    println!("\nRemoving the tablet screen…");
+    tokio::task::spawn_blocking(move || hold.release()).await??;
+    println!("Done: your laptop screen is back to normal.");
+    outcome
+}
+
+async fn session(a: &StartArgs, virt: &Output) -> Result<()> {
+    let (w, h) = a.stream.size();
+    let side = a.side;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let cap = pick_screen(&virt).await?;
+    let cap = pick_screen(virt, a.stream.choose_again).await?;
     println!("  ✓ Sharing {}.", virt.name);
 
     let source = Box::new(bridge_encoder::gst::GstSource::new(
@@ -105,9 +93,9 @@ async fn session(a: &StartArgs) -> Result<()> {
 
 /// Ask for the tablet screen in the portal dialog; re-ask on cancel or a
 /// different screen. The first try reuses the remembered choice.
-async fn pick_screen(virt: &Output) -> Result<PortalCapture> {
+async fn pick_screen(virt: &Output, choose_again: bool) -> Result<PortalCapture> {
     for attempt in 0..4 {
-        let reuse = attempt == 0;
+        let reuse = attempt == 0 && !choose_again;
         if reuse {
             println!(
                 "  If a screen-share window opens, select \"{}\" and click Share.",

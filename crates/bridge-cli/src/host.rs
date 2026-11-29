@@ -50,6 +50,16 @@ pub async fn serve(args: StreamArgs, mut source: Box<dyn VideoSource>) -> Result
         };
         let listener = match Listener::bind(addr, args.allow_any_interface).await {
             Ok(l) => l,
+            Err(bridge_transport::TransportError::Io(e))
+                if e.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                bail!(
+                    "port {} is already in use on {} — another setu is probably running \
+                     (stop it, or run `setu stop`)",
+                    addr.port(),
+                    addr.ip()
+                );
+            }
             Err(e) if args.listen.is_none() => {
                 // The link went away between detection and bind; start over.
                 warn!("could not listen on {addr}: {e}");

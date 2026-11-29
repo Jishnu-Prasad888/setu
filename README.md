@@ -50,7 +50,17 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 2. It asks you to pick **Virtual-1** in COSMIC's screen-share window. The choice is remembered, and picking a different screen asks again.
 3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The app finds the computer and connects by itself, with no address to type.
 
-`setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
+`setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0, without asking for the password again. If `setu` is killed or crashes, the tablet screen is removed anyway. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| App says *Can't reach … — retrying*, or *A VPN is on* | A VPN on the tablet (Tailscale, WireGuard, …) is routing the connection away from the USB cable. Turn it off, or exclude Setu in the VPN's split-tunneling settings. |
+| App keeps *Looking for your computer…* | Check that USB tethering is on and `setu start` is running; `setu doctor` lists the tethering link. |
+| `setu start is already running` | Use that terminal, or run `setu stop`. |
+| `port 7878 is already in use` | Another setu is running: `pgrep -a setu`, then `setu stop`. |
+| No screen-share window and no picture | Run `setu start --choose-again` to pick Virtual-1 again. |
 
 To mirror instead of extend, run `setu` with no command and pick your laptop screen.
 
@@ -80,19 +90,24 @@ android/                 Kotlin client (M1)
 docs/                    architecture, protocol, ADRs, spike reports
 ```
 
-## Build
+## Build from source
+
+Computer (Rust stable, plus `libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev`):
 
 ```sh
 cargo test --workspace
-cargo build -p bridge-cli                       # file source only
-cargo build -p bridge-cli --features gstreamer  # + screen capture and live sources
-                                                # (needs libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev)
+cargo build --release -p bridge-cli --features gstreamer
+install -Dm755 target/release/setu ~/.local/bin/setu      # repeat after every rebuild
 ```
 
-Android, with JDK 17 and `ANDROID_HOME` / `android/local.properties` pointing at the SDK:
+Without `--features gstreamer` you get a file-replay-only build, with no screen capture.
+
+Tablet app (JDK 17 and the Android SDK, platform 35):
 
 ```sh
+export ANDROID_HOME=~/Android/Sdk        # or put sdk.dir=... in android/local.properties
 cd android && ./gradlew :app:testDebugUnitTest :app:assembleDebug
+# → android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
 ## Developer options

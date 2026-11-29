@@ -5,6 +5,7 @@
 #   sudo scripts/setu-vkms.sh down
 #   sudo scripts/setu-vkms.sh replug   # off, wait, on: if COSMIC missed the hotplug
 #   scripts/setu-vkms.sh status        # no root needed
+#   ... hold                            # used by `setu start`, see hold() below
 #
 # Safety (docs/spikes/ROLLBACK.md):
 #  - Uses only the in-tree, signed vkms module and configfs under /sys.
@@ -43,7 +44,7 @@ status() {
 up() {
     need_root up
     if [[ -d $V ]]; then
-        echo "$DEV already exists"; status; exit 0
+        echo "$DEV already exists"; return 0
     fi
     if ! grep -q '^vkms ' /proc/modules; then
         modprobe vkms create_default_dev=0
@@ -95,10 +96,29 @@ down() {
     fi
 }
 
+# `setu start` runs this once (one password prompt) and keeps our stdin open.
+# Lines on stdin are requests; EOF means setu has exited for any reason
+# (Ctrl+C, `setu stop`, crash), and the display is removed. Ctrl+C in the
+# terminal is ignored here so cleanup can't be skipped.
+hold() {
+    need_root hold
+    trap '' INT HUP
+    up >/dev/null
+    echo READY
+    while IFS= read -r req; do
+        case $req in
+            replug) replug >/dev/null ;;
+        esac
+        echo DONE
+    done
+    down >/dev/null
+}
+
 case ${1:-status} in
     up) up ;;
     down) down ;;
     replug) replug ;;
+    hold) hold ;;
     status) status ;;
-    *) echo "usage: $0 up|down|replug|status" >&2; exit 2 ;;
+    *) echo "usage: $0 up|down|replug|status|hold" >&2; exit 2 ;;
 esac

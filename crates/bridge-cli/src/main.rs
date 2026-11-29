@@ -214,19 +214,25 @@ fn make_source(args: &StreamArgs) -> Result<Box<dyn bridge_encoder::VideoSource>
 /// `setu stop`: end a running `setu start`, then remove the tablet screen
 /// here (this terminal can show the password prompt).
 fn start_stop() -> Result<()> {
-    if let Some(pid) = running_start_pid() {
-        println!("Stopping setu (pid {pid})…");
+    let running = running_start_pids();
+    for &pid in &running {
+        // It removes its own screen on the way out (no password needed).
+        println!("Stopping setu start (pid {pid})…");
         let _ = std::process::Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .status();
-        for _ in 0..50 {
-            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for _ in 0..150 {
+        if running
+            .iter()
+            .all(|p| !std::path::Path::new(&format!("/proc/{p}")).exists())
+        {
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
     if vout::device_exists() {
+        // Left over (e.g. an older setu was killed): remove it here.
         println!("Removing the tablet screen…");
     }
     vout::tear_down()?;
@@ -234,20 +240,21 @@ fn start_stop() -> Result<()> {
     Ok(())
 }
 
-pub fn pid_file() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-    dir.join("setu-start.pid")
-}
-
-fn running_start_pid() -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(pid_file())
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let argv: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-    let is_setu =
-        argv.first().is_some_and(|a| a.ends_with(b"setu")) && argv.iter().any(|a| *a == b"start");
-    is_setu.then_some(pid)
+/// Other `setu start` processes of this user (found via /proc, so a killed
+/// or older instance is never missed).
+pub fn running_start_pids() -> Vec<u32> {
+    let me = std::process::id();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return vec![];
+    };
+    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me)
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| {
+                let argv: Vec<&[u8]> = c.split(|&b| b == 0).collect();
+                argv.first().is_some_and(|a| a.ends_with(b"setu"))
+                    && argv.get(1).is_some_and(|a| *a == b"start")
+            })
+        })
+        .collect()
 }
