@@ -68,7 +68,7 @@ fn run(fd: RawFd, node: u32, pipeline: &str, secs: u64) -> (Option<f64>, String)
         .lines()
         .filter_map(|l| l.split("average: ").nth(1))
         .filter_map(|v| v.trim().trim_end_matches('"').parse::<f64>().ok())
-        .last();
+        .next_back();
     let caps = text
         .lines()
         .find(|l| l.contains("pipewiresrc0.GstPad:src: caps"))
