@@ -130,6 +130,7 @@ dependencies = [
  "bridge-protocol",
  "bridge-transport",
  "clap",
+ "libc",
  "serde_json",
  "tokio",
  "tracing",

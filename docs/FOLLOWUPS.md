@@ -15,3 +15,21 @@ Known issues and small improvements deferred from finished milestones. Each item
 - [ ] **iperf3 throughput over USB tethering**, and whether tethering must be re-enabled after each replug (S4 leftovers).
 - [ ] **Host test-source jitter.** `videotestsrc` occasionally delivers 53–55 fps in one second and 63–67 fps in the next. It's harmless, but it makes fps dips in the soak data noisy. Consider reporting fps over a sliding window.
 - [ ] **adb install needs plugdev/udev access** (`no permissions`). APKs are sideloaded manually for now. Optional: document the udev rule; it is a persistent system change, so the user decides.
+
+## From M2 (extend performance, 2026-11-29)
+
+- [ ] **The virtual display tops out at ~20–30 fps, set by COSMIC, not setu.** cosmic-comp renders the vkms output with Mesa's software renderer (`llvmpipe` threads): vkms has no render node, and handing frames from the iGPU to it fails (`Error importing dmabuf from renderD128 to card2: Failed to import buffer` in the journal). Measured with `examples/capture_bench.rs` and a 60 fps window on Virtual-1, while `setu start` was running:
+
+  | Mode | Capture fps | cosmic-comp CPU |
+  |---|---|---|
+  | 1920×1200 | 19.3 | 421% |
+  | 1680×1050 | 22.0 | 388% |
+  | 1280×800 | 30.3 | 315% |
+
+  cosmic-comp still used ~323% CPU with the tablet screen static. Everything after capture keeps up: encode ~3 ms, no drops, tablet decode ~16 ms. The screencast offers only RGBA in system memory for this output, so DMA-BUF capture isn't possible either.
+
+  Options:
+  - Report it upstream to cosmic-comp: render outputs on GPU-less DRM devices with the primary GPU and copy, instead of llvmpipe. Also report the vkms PRIME import failure on kernel 7.2.
+  - Try EVDI, which accepts PRIME imports. It needs DKMS and Secure Boot MOK enrolment, so the user must approve it.
+  - Lower resolution helps only a little.
+
