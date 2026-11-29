@@ -30,6 +30,10 @@ class SetuController(val session: ClientSession) {
     private val _paused = MutableStateFlow(false)
     val paused: StateFlow<Boolean> = _paused
 
+    /** Why the last attempt failed, kept across retries so the UI can show it. */
+    private val _lastFailure = MutableStateFlow<String?>(null)
+    val lastFailure: StateFlow<String?> = _lastFailure
+
     private var lastAttempt = 0L
     private var hostWasGone = true
     private var loop: Job? = null
@@ -78,6 +82,11 @@ class SetuController(val session: ClientSession) {
     }
 
     private fun tick() {
+        when (val st = session.state.value) {
+            is SessionState.Failed -> _lastFailure.value = st.reason
+            is SessionState.Streaming -> _lastFailure.value = null
+            else -> Unit
+        }
         val host = discovery.host.value
         if (host == null) {
             // A fresh plug-in after the host vanished re-arms auto-connect.

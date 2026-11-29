@@ -159,6 +159,8 @@ private fun App(
     val state by session.state.collectAsState()
     val host by controller.discovery.host.collectAsState()
     val paused by controller.paused.collectAsState()
+    val lastFailure by controller.lastFailure.collectAsState()
+    val vpnActive = rememberVpnActive()
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
 
     val streaming = state is SessionState.Streaming
@@ -177,6 +179,8 @@ private fun App(
             state = state,
             host = host,
             paused = paused,
+            lastFailure = lastFailure,
+            vpnActive = vpnActive,
             initialHost = initialHost,
             initialPort = initialPort,
             onConnect = controller::userConnect,
@@ -196,6 +200,8 @@ private fun HomeScreen(
     state: SessionState,
     host: DiscoveredHost?,
     paused: Boolean,
+    lastFailure: String?,
+    vpnActive: Boolean,
     initialHost: String,
     initialPort: Int,
     onConnect: () -> Unit,
@@ -217,7 +223,8 @@ private fun HomeScreen(
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            StatusCard(state, host, paused, onConnect)
+            StatusCard(state, host, paused, lastFailure, onConnect)
+            if (vpnActive) VpnWarning()
             if (host == null) SetupSteps()
 
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -232,7 +239,13 @@ private fun HomeScreen(
 }
 
 @Composable
-private fun StatusCard(state: SessionState, host: DiscoveredHost?, paused: Boolean, onConnect: () -> Unit) {
+private fun StatusCard(
+    state: SessionState,
+    host: DiscoveredHost?,
+    paused: Boolean,
+    lastFailure: String?,
+    onConnect: () -> Unit,
+) {
     val connecting = state is SessionState.Connecting
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(20.dp)) {
         Row(
@@ -246,8 +259,11 @@ private fun StatusCard(state: SessionState, host: DiscoveredHost?, paused: Boole
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val (title, detail) = when {
+                    // Retrying after a failure: say why instead of a bare "Connecting…".
+                    host != null && !paused && lastFailure != null ->
+                        "Can't reach ${host.name} — retrying" to explain(lastFailure)
                     connecting -> "Connecting…" to ((state as SessionState.Connecting).target)
-                    host == null -> "Looking for your computer…" to lastError(state)
+                    host == null -> "Looking for your computer…" to lastFailure?.let { "Last connection: " + explain(it) }
                     paused -> "Found ${host.name}" to "Tap Connect to show its screen here."
                     else -> "Found ${host.name}" to "Starting…"
                 }
@@ -266,14 +282,47 @@ private fun StatusDot(color: Color) {
     Box(Modifier.size(14.dp).clip(CircleShape).background(color))
 }
 
-private fun lastError(state: SessionState): String? {
-    val reason = (state as? SessionState.Failed)?.reason ?: return null
-    return "Last connection: " + when {
+private fun explain(reason: String): String {
+    return when {
         "ECONNREFUSED" in reason || "refused" in reason -> "the computer isn't running setu"
         "host closed" in reason || "host stopped" in reason -> "the computer stopped sharing"
         "ETIMEDOUT" in reason || "timed out" in reason -> "the computer didn't answer"
         "ENETUNREACH" in reason || "unreachable" in reason -> "no connection to the computer"
         else -> reason
+    } + if ("failed to connect" in reason) "\n($reason)" else ""
+}
+
+/** Polls for an active VPN: VPNs capture app traffic and can bypass the USB link. */
+@Composable
+private fun rememberVpnActive(): Boolean {
+    val ctx = LocalContext.current
+    var active by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val cm = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        while (true) {
+            @Suppress("DEPRECATION")
+            active = cm.allNetworks.any {
+                cm.getNetworkCapabilities(it)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            kotlinx.coroutines.delay(2000)
+        }
+    }
+    return active
+}
+
+@Composable
+private fun VpnWarning() {
+    Surface(color = Color(0xFF3A2A12), shape = RoundedCornerShape(16.dp)) {
+        Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("A VPN is on", style = MaterialTheme.typography.titleSmall, color = Color(0xFFFFD58A))
+            Text(
+                "VPN apps (Tailscale, WireGuard, …) can send Setu's connection away from the USB cable, " +
+                    "so it never reaches the computer. Turn the VPN off, or exclude Setu from it " +
+                    "(in Tailscale: Settings → Split tunneling / Excluded apps).",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color(0xFFEADFCB),
+            )
+        }
     }
 }
 
