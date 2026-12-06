@@ -109,8 +109,8 @@ fn run(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Set `name` to `w`x`h` (refresh closest to 60 Hz) at logical `x`,`y`.
-pub fn set_mode(o: &Output, w: u32, h: u32, x: i32, y: i32) -> Result<()> {
+/// Set `name` to `w`x`h` (refresh closest to 60 Hz) at `scale` and logical `x`,`y`.
+pub fn set_mode(o: &Output, w: u32, h: u32, scale: f64, x: i32, y: i32) -> Result<()> {
     let refresh = o
         .modes
         .iter()
@@ -130,6 +130,7 @@ pub fn set_mode(o: &Output, w: u32, h: u32, x: i32, y: i32) -> Result<()> {
     let hz = format!("{:.3}", f64::from(refresh) / 1000.0);
     let (xs, ys) = (x.to_string(), y.to_string());
     let (ws, hs) = (w.to_string(), h.to_string());
+    let sc = scale.to_string();
     run(&[
         "mode",
         &o.name,
@@ -141,6 +142,8 @@ pub fn set_mode(o: &Output, w: u32, h: u32, x: i32, y: i32) -> Result<()> {
         &xs,
         "--pos-y",
         &ys,
+        "--scale",
+        &sc,
     ])
 }
 

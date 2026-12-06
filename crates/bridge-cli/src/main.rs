@@ -81,7 +81,7 @@ pub struct StreamArgs {
     /// H.264 Annex-B file for `--source file`.
     #[arg(long)]
     file: Option<PathBuf>,
-    /// Stream size, WIDTHxHEIGHT [default: 1920x1080; `start`: fit the connected device's screen].
+    /// Stream size, WIDTHxHEIGHT [default: 1920x1080; `start --fit`: fit the connected device's screen].
     #[arg(long, value_parser = parse_size)]
     size: Option<(u32, u32)>,
     #[arg(long, default_value_t = 60)]

@@ -159,9 +159,9 @@ fn physical() -> Result<Vec<Output>> {
         .collect())
 }
 
-/// Create the virtual display (or adopt a leftover one) at `w`x`h` beside
-/// the existing screens. The returned [`Hold`] removes it again.
-pub fn bring_up(w: u32, h: u32, side: Side) -> Result<(Hold, Output)> {
+/// Create the virtual display (or adopt a leftover one) at `w`x`h` and
+/// `scale` beside the existing screens. The returned [`Hold`] removes it again.
+pub fn bring_up(w: u32, h: u32, scale: f64, side: Side) -> Result<(Hold, Output)> {
     let layout: Vec<_> = physical()?
         .into_iter()
         .map(|o| (o.name, o.x, o.y))
@@ -182,15 +182,17 @@ pub fn bring_up(w: u32, h: u32, side: Side) -> Result<(Hold, Output)> {
             .args(["enable", &virt.name])
             .status();
     }
-    apply(&virt, w, h, side)?;
+    apply(&virt, w, h, scale, side)?;
     let virt = find_virtual()?.unwrap_or(virt);
     Ok((hold, virt))
 }
 
-/// Set the virtual display to `w`x`h` and place it at the right edge of the
-/// rightmost screen (or left of the leftmost one), top-aligned with it.
-pub fn apply(virt: &Output, w: u32, h: u32, side: Side) -> Result<()> {
+/// Set the virtual display to `w`x`h` at `scale` and place it at the right
+/// edge of the rightmost screen (or left of the leftmost one), top-aligned
+/// with it.
+pub fn apply(virt: &Output, w: u32, h: u32, scale: f64, side: Side) -> Result<()> {
     let screens = physical()?;
+    let logical_w = (f64::from(w) / scale).round() as i32;
     let edge = |o: &Output| o.x + o.logical_size().map_or(0, |s| s.0);
     let (x, y) = match side {
         Side::Right => screens
@@ -200,9 +202,9 @@ pub fn apply(virt: &Output, w: u32, h: u32, side: Side) -> Result<()> {
         Side::Left => screens
             .iter()
             .min_by_key(|o| o.x)
-            .map_or((0, 0), |o| (o.x - w as i32, o.y)),
+            .map_or((0, 0), |o| (o.x - logical_w, o.y)),
     };
-    cosmic::set_mode(virt, w, h, x, y)?;
+    cosmic::set_mode(virt, w, h, scale, x, y)?;
     // Let the compositor (and the PipeWire stream) pick up the new mode.
     std::thread::sleep(Duration::from_millis(500));
     Ok(())

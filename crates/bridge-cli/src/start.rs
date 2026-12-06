@@ -22,14 +22,21 @@ pub struct StartArgs {
     /// Which side of the laptop screen the tablet sits on.
     #[arg(long, value_enum, default_value = "right")]
     side: Side,
+    /// Display scale of the tablet screen (1.5 = 150%).
+    #[arg(long, default_value_t = 1.5)]
+    scale: f64,
+    /// Switch the tablet screen to the mode that best fits each device's
+    /// screen as it connects, instead of a fixed --size (default 1920x1080).
+    #[arg(long, conflicts_with = "size")]
+    fit: bool,
     #[command(flatten)]
     stream: StreamArgs,
 }
 
 pub async fn run(mut a: StartArgs) -> Result<()> {
-    // Without --size, start at a common 16:9 mode and switch to the best
-    // match for each device's screen when it connects.
-    let auto_size = a.stream.size.is_none();
+    // 1920x1080 unless --size; with --fit, start there and switch to the
+    // best match for each device's screen when it connects.
+    let auto_size = a.fit;
     a.stream.size.get_or_insert((1920, 1080));
     a.stream.source = Some(crate::SourceKind::Portal);
     if let Some(pid) = crate::running_start_pids().first() {
@@ -37,6 +44,10 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
     }
     let (w, h) = a.stream.size();
     let side = a.side;
+    let scale = a.scale;
+    if !(0.5..=4.0).contains(&scale) {
+        bail!("--scale must be between 0.5 and 4");
+    }
     if auto_size {
         println!(
             "Setu: adding the tablet as a second screen, {} of your screens.",
@@ -44,12 +55,13 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
         );
     } else {
         println!(
-            "Setu: adding the tablet as a second screen ({w}x{h}), {} of your screens.",
+            "Setu: adding the tablet as a second screen ({w}x{h} at {:.0}%), {} of your screens.",
+            scale * 100.0,
             side.name()
         );
     }
     println!("  Creating a screen needs admin rights; you may be asked for your password once.");
-    let (hold, virt) = tokio::task::spawn_blocking(move || vout::bring_up(w, h, side)).await??;
+    let (hold, virt) = tokio::task::spawn_blocking(move || vout::bring_up(w, h, scale, side)).await??;
     println!("  ✓ {} is ready.", virt.name);
 
     let mut term = signal(SignalKind::terminate())?;
@@ -69,6 +81,7 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     let side_name = a.side.name();
     let (w, h) = a.stream.size();
     let side = a.side;
+    let scale = a.scale;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let cap = pick_screen(virt, a.stream.choose_again).await?;
     println!("  ✓ Sharing {}.", virt.name);
@@ -99,7 +112,7 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     let fit_virt = virt.clone();
     let fit = move |dw: u32, dh: u32| -> Option<(u32, u32)> {
         let (w, h) = vout::best_mode(&fit_virt.modes, dw, dh, vout::AUTO_MAX_PIXELS)?;
-        match vout::apply(&fit_virt, w, h, side) {
+        match vout::apply(&fit_virt, w, h, scale, side) {
             Ok(()) => Some((w, h)),
             Err(e) => {
                 tracing::warn!("could not resize the tablet screen: {e:#}");

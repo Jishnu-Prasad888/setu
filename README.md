@@ -46,7 +46,7 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 ```
 
 `setu start` walks you through it:
-1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your screens; use `--side left` for the other side. When a phone or tablet connects, the screen switches to the mode that best matches the device's shape and resolution, up to about 1920×1200 for smooth 60 fps. `--size WxH` sets a fixed size instead.
+1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your screens; use `--side left` for the other side. The screen is 1920×1080 at 150% scale; `--size WxH` and `--scale` change that, and `--fit` instead switches to the mode that best matches each connecting device's shape and resolution (up to about 1920×1200 for smooth 60 fps).
 2. It asks you to pick **Virtual-1** in COSMIC's screen-share window. The choice is remembered, and picking a different screen asks again.
 3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The computer finds the device on the USB link and connects to it, with no address to type. This works whether or not the device is also on Wi-Fi.
 
