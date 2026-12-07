@@ -4,7 +4,7 @@
 use crate::StreamArgs;
 use crate::tether;
 use anyhow::{Context, Result, anyhow, bail};
-use bridge_encoder::{EncodedAu, VideoSource, monotonic_us};
+use bridge_encoder::{AuSink, EncodedAu, VideoSource, monotonic_us};
 use bridge_protocol::control::control_message::Msg;
 use bridge_protocol::control::{
     ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop, VideoConfig,
@@ -24,6 +24,25 @@ use tracing::{info, warn};
 const VIDEO_QUEUE_DEPTH: usize = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_SILENCE: Duration = Duration::from_secs(3);
+/// Every source sends frames continuously (the PipeWire capture re-sends the
+/// last frame every 100 ms on a still screen), so this long without one
+/// means capture or encoding has stalled.
+const VIDEO_STALL: Duration = Duration::from_secs(2);
+/// Pipeline restarts in a row, with no frame in between, before giving up.
+const MAX_PIPELINE_RESTARTS: u32 = 2;
+
+/// Video stopped and restarting the pipeline didn't bring it back. Returned
+/// by [`serve`]; the caller may reopen the screen share and serve again.
+#[derive(Debug)]
+pub struct CaptureLost;
+
+impl std::fmt::Display for CaptureLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("screen capture stopped and restarting it did not help")
+    }
+}
+
+impl std::error::Error for CaptureLost {}
 
 /// Chooses the stream size for a client's screen (width, height), e.g. by
 /// switching the virtual display to its best matching mode. `None` keeps
@@ -132,6 +151,7 @@ pub async fn serve(
                     return Ok(());
                 }
                 Ok(End::ClientLeft(why)) => info!("session ended: {why}"),
+                Ok(End::CaptureLost) => return Err(CaptureLost.into()),
                 Err(e) => warn!("session failed: {e:#}"),
             }
             if link.as_ref().is_some_and(|l| !tether::still_up(l)) {
@@ -180,6 +200,8 @@ impl Drop for AbortOnDrop {
 
 enum End {
     ClientLeft(String),
+    /// Video stalled and pipeline restarts didn't help.
+    CaptureLost,
     Interrupted,
     Deadline,
 }
@@ -243,10 +265,11 @@ async fn run_session(
     let queue = Arc::new(VideoQueue::new(VIDEO_QUEUE_DEPTH));
     let metrics = Arc::new(Metrics::default());
     let key = source.keyframe_handle();
-    {
+    // Kept so the watchdog can restart the source with the same sink.
+    let sink: AuSink = {
         let (queue, metrics, key) = (queue.clone(), metrics.clone(), key.clone());
         let video_seq = AtomicU32::new(0);
-        source.start(Arc::new(move |mut au: EncodedAu| {
+        Arc::new(move |mut au: EncodedAu| {
             metrics.on_au(&au);
             // Declare "no reordering" so decoders output immediately
             // (Exynos held ~4 frames without it; see bridge_encoder::sps).
@@ -279,8 +302,9 @@ async fn run_session(
                 }
                 Offer::DroppedWaitingForKey | Offer::Closed => 0,
             };
-        }))?;
-    }
+        })
+    };
+    source.start(sink.clone())?;
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(32);
     let writer_task = {
@@ -363,6 +387,10 @@ async fn run_session(
     tick.tick().await;
     let mut reader_task = reader_task;
     let mut writer_task = writer_task;
+    // Stall watchdog: (frame count, when it last changed, restarts since).
+    let mut last_aus = metrics.aus_in.load(Ordering::Relaxed);
+    let mut last_frame_at = Instant::now();
+    let mut restarts: u32 = 0;
     let end = loop {
         tokio::select! {
             r = &mut reader_task => break match r {
@@ -392,6 +420,30 @@ async fn run_session(
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     break End::Deadline;
                 }
+                let aus = metrics.aus_in.load(Ordering::Relaxed);
+                if aus != last_aus {
+                    if restarts > 0 {
+                        info!("video is flowing again");
+                    }
+                    (last_aus, last_frame_at, restarts) = (aus, Instant::now(), 0);
+                } else if last_frame_at.elapsed() >= VIDEO_STALL {
+                    if restarts >= MAX_PIPELINE_RESTARTS {
+                        warn!("still no video after {restarts} capture restarts");
+                        break End::CaptureLost;
+                    }
+                    restarts += 1;
+                    warn!(
+                        "no video for {:.0} s; restarting capture ({restarts}/{MAX_PIPELINE_RESTARTS})",
+                        last_frame_at.elapsed().as_secs_f64()
+                    );
+                    source.stop();
+                    if let Err(e) = source.start(sink.clone()) {
+                        warn!("could not restart capture: {e}");
+                        break End::CaptureLost;
+                    }
+                    key();
+                    last_frame_at = Instant::now();
+                }
             }
         }
     };
@@ -399,8 +451,12 @@ async fn run_session(
     // ---- teardown --------------------------------------------------------
     source.stop();
     if !matches!(end, End::ClientLeft(_)) {
+        let reason = match end {
+            End::CaptureLost => "screen capture stopped",
+            _ => "host stopping",
+        };
         let _ = ctrl_tx.try_send(ctrl(Msg::SessionStop(SessionStop {
-            reason: "host stopping".into(),
+            reason: reason.into(),
         })));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

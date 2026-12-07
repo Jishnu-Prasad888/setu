@@ -284,12 +284,16 @@ impl GstSource {
             ),
             // Frames arrive on damage only. keepalive-time re-sends the last
             // frame on a static screen so keyframe requests are answered
-            // within 100 ms. videorate caps a 144 Hz monitor at the stream
+            // within 100 ms. min-buffers: cosmic-screencast offers 4 buffers
+            // by default (range 1-32), and this pipeline can hold 4 at once
+            // (keepalive's last frame, videorate's previous frame, the leaky
+            // queue, the encoder input). With none left to fill, the stream
+            // stalled for good with no error (2026-12-07); ask for 8. videorate caps a 144 Hz monitor at the stream
             // fps (drop only, never duplicates). videoscale letterboxes the monitor into the
             // stream size (normally identical: the virtual output's mode is
             // set to the stream size).
             Capture::PipeWire { fd, node } => format!(
-                "pipewiresrc fd={fd} path={node} always-copy=false keepalive-time=100 do-timestamp=true \
+                "pipewiresrc fd={fd} path={node} always-copy=false keepalive-time=100 min-buffers=8 do-timestamp=true \
                  ! videorate drop-only=true max-rate={fps} \
                  ! videoscale ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1"
             ),
@@ -463,11 +467,38 @@ impl VideoSource for GstSource {
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(p) = self.pipeline.take() {
-            let _ = p.set_state(gst::State::Null);
+            stop_pipeline(p);
         }
         if let Some(t) = self.bus_thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// How long [`stop_pipeline`] waits before abandoning a pipeline.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Set `p` to Null, but give up after [`STOP_TIMEOUT`]. A jammed PipeWire
+/// stream made `set_state(Null)` block forever (2026-12-07): Ctrl+C hung,
+/// and so would a watchdog restart. An abandoned pipeline stays on its own
+/// thread until the process exits.
+fn stop_pipeline(p: gst::Pipeline) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("setu-gst-stop".into())
+        .spawn(move || {
+            let _ = p.set_state(gst::State::Null);
+            let _ = tx.send(());
+        });
+    if let Err(e) = spawned {
+        warn!("could not stop the pipeline on its own thread: {e}");
+        return;
+    }
+    if rx.recv_timeout(STOP_TIMEOUT).is_err() {
+        warn!(
+            "capture pipeline did not stop within {} s; abandoning it",
+            STOP_TIMEOUT.as_secs()
+        );
     }
 }
 

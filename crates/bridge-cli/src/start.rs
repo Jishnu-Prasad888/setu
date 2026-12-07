@@ -14,7 +14,12 @@ use crate::{StreamArgs, host};
 use anyhow::{Result, bail};
 use bridge_capture::CaptureError;
 use bridge_capture::portal::{self, PortalCapture};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Reopen the screen share at most this often in a row before giving up.
+const MAX_REOPENS: u32 = 3;
+/// A reopen this long after the previous one starts a new count.
+const REOPEN_WINDOW: Duration = Duration::from_secs(300);
 use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(clap::Args, Debug)]
@@ -83,20 +88,21 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     let side = a.side;
     let scale = a.scale;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let cap = pick_screen(virt, a.stream.choose_again).await?;
+    let mut cap = pick_screen(virt, a.stream.choose_again).await?;
     println!("  ✓ Sharing {}.", virt.name);
-
-    let source = Box::new(bridge_encoder::gst::GstSource::new(
-        bridge_encoder::gst::Capture::PipeWire {
-            fd: cap.fd(),
-            node: cap.node_id,
-        },
-        w,
-        h,
-        a.stream.fps,
-        a.stream.bitrate_kbps,
-        &a.stream.encoder,
-    )?);
+    let make_source = |cap: &PortalCapture| -> Result<Box<bridge_encoder::gst::GstSource>> {
+        Ok(Box::new(bridge_encoder::gst::GstSource::new(
+            bridge_encoder::gst::Capture::PipeWire {
+                fd: cap.fd(),
+                node: cap.node_id,
+            },
+            w,
+            h,
+            a.stream.fps,
+            a.stream.bitrate_kbps,
+            &a.stream.encoder,
+        )?))
+    };
 
     println!();
     println!("Now on the tablet:");
@@ -121,9 +127,35 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
         }
     };
     let fit_ref: Option<&host::Fit> = if auto_size { Some(&fit) } else { None };
-    let r = host::serve(a.stream.clone(), source, fit_ref).await;
-    cap.close().await;
-    r
+    let (mut reopens, mut last_reopen) = (0u32, Instant::now());
+    loop {
+        let source = match make_source(&cap) {
+            Ok(s) => s,
+            Err(e) => {
+                cap.close().await;
+                return Err(e);
+            }
+        };
+        let r = host::serve(a.stream.clone(), source, fit_ref).await;
+        cap.close().await;
+        let Err(e) = r else { return Ok(()) };
+        if e.downcast_ref::<host::CaptureLost>().is_none() {
+            return Err(e);
+        }
+        // The compositor's stream is stuck; a new screen-share session
+        // (the remembered choice, so usually no dialog) gets a fresh one.
+        if last_reopen.elapsed() > REOPEN_WINDOW {
+            reopens = 0;
+        }
+        reopens += 1;
+        last_reopen = Instant::now();
+        if reopens > MAX_REOPENS {
+            bail!("{e}; gave up after reopening the screen share {MAX_REOPENS} times");
+        }
+        tracing::warn!("{e}; reopening the screen share ({reopens}/{MAX_REOPENS})");
+        cap = pick_screen(virt, false).await?;
+        println!("  ✓ Sharing {} again; the tablet reconnects by itself.", virt.name);
+    }
 }
 
 /// Ask for the tablet screen in the portal dialog; re-ask on cancel or a
