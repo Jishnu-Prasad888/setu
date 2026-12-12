@@ -41,6 +41,8 @@ pub enum Channel {
     Video = 1,
     Telemetry = 2,
     Input = 3,
+    /// Host → client: raw PCM, 48 kHz, stereo, S16LE.
+    Audio = 4,
 }
 
 impl TryFrom<u8> for Channel {
@@ -51,6 +53,7 @@ impl TryFrom<u8> for Channel {
             1 => Channel::Video,
             2 => Channel::Telemetry,
             3 => Channel::Input,
+            4 => Channel::Audio,
             other => return Err(FrameError::UnknownChannel(other)),
         })
     }

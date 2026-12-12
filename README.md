@@ -53,6 +53,28 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 
 `setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0, without asking for the password again. If `setu` is killed or crashes, the tablet screen is removed anyway. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
 
+## Sound on the tablet
+
+```sh
+setu start --audio
+```
+
+The tablet plays what the computer plays, along with the computer's own speakers. In the tray it is **Play sound on the tablet too** (off by default). The app on the tablet must be new enough to play it, and the computer needs `parec`, `pactl` (package `pulseaudio-utils`) and `pw-loopback` (PipeWire).
+
+To set how loud the tablet plays from the computer, use **Tablet volume…** in the tray (a slider; needs `python3-gi` and GTK 3) or `setu audio-volume 60`. It sets the tablet's media volume, and changes made with the tablet's buttons show up there too. It applies while the tablet is connected; the tablet has its own steps (usually 15), so it lands on the nearest one. On the tablet, use its volume buttons or the **Volume** slider in the app: open the controls (tap the picture, or the handle on the right edge when touch is on).
+
+> **Tablet much quieter than the computer?** Turn up the volume inside the app that is playing (Spotify, the browser tab, …). The tablet gets the sound as apps produce it: the computer's output volume, including a boost above 100%, only makes the computer's own speakers louder. So a player left at 30% sounds faint on the tablet even with **Tablet volume** at 100%. With the player turned up, set the two loudness levels separately: the computer with its volume keys, the tablet with **Tablet volume**. Lower the tablet first, or it may suddenly be loud.
+
+The two are rarely in step, which sounds like an echo. Adjust it while it plays, with **Sound sync** in the tray or:
+
+```sh
+setu audio-sync 100    # computer speakers 100 ms later (tablet was behind)
+setu audio-sync -150   # tablet 150 ms later (computer was behind, e.g. Bluetooth)
+setu audio-sync 0
+```
+
+To delay the computer's speakers, Setu adds a temporary output called **Setu (synced speakers)** and makes it the default while the tablet is connected; it disappears with Setu and your own output takes over again. Sound then reaches the speakers late, so video watched on the computer is out of step by the same amount.
+
 ## Touch
 
 The tablet works as a touchscreen for the screen it shows: tap, drag, and multi-finger gestures that apps support. The first time, COSMIC asks you to allow remote control and choose the screen; pick **Virtual-1**. It needs the app and `setu` from the same version.

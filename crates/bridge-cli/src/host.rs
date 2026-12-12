@@ -2,13 +2,15 @@
 //! metrics. Sessions are served one at a time (single client in M1).
 
 use crate::StreamArgs;
+use crate::audio;
 use crate::status;
 use crate::tether;
 use anyhow::{Context, Result, anyhow, bail};
 use bridge_encoder::{AuSink, EncodedAu, VideoSource, monotonic_us};
 use bridge_protocol::control::control_message::Msg;
 use bridge_protocol::control::{
-    ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop, TouchEvent, VideoConfig,
+    AudioVolume, ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop,
+    TouchEvent, VideoConfig,
 };
 use bridge_protocol::{Channel, Frame, flags};
 use bridge_transport::tcp::{Listener, TcpReader, TcpWriter};
@@ -273,6 +275,7 @@ async fn run_session(
             software: format!("setu/{}", env!("CARGO_PKG_VERSION")),
         })))
         .await?;
+    let volume = (args.audio && caps.audio).then(|| Arc::new(audio::VolumeSync::new()));
     writer
         .write_frame(&ctrl(Msg::VideoConfig(VideoConfig {
             codec: Codec::H264 as i32,
@@ -282,6 +285,7 @@ async fn run_session(
             bitrate_kbps: si.bitrate_kbps,
             encoder: si.encoder.clone(),
             touch: touch.is_some(),
+            audio_volume: volume.is_some(),
         })))
         .await?;
     tracing::debug!(?si, "video config sent");
@@ -331,11 +335,24 @@ async fn run_session(
     };
     source.start(sink.clone())?;
 
+    // Sound, if asked for and the app can play it. Without it the channel
+    // is closed from the start, which switches the writer's branch off.
+    let (mut audio_rx, audio_feed) = if args.audio && caps.audio {
+        let (rx, feed) = audio::start();
+        (rx, Some(feed))
+    } else {
+        if args.audio {
+            warn!("the app on the tablet is too old to play sound; update it");
+        }
+        (mpsc::channel(1).1, None)
+    };
+
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Frame>(32);
     let writer_task = {
         let queue = queue.clone();
         let metrics = metrics.clone();
         tokio::spawn(async move {
+            let mut audio_seq = 0u32;
             loop {
                 tokio::select! {
                     biased;
@@ -343,6 +360,12 @@ async fn run_session(
                         Some(f) => writer.write_frame(&f).await?,
                         None => break,
                     },
+                    // Small and steady, so it goes before video.
+                    Some(pcm) = audio_rx.recv() => {
+                        let f = Frame::new(Channel::Audio, 0, audio_seq, monotonic_us(), pcm);
+                        audio_seq = audio_seq.wrapping_add(1);
+                        writer.write_frame(&f).await?;
+                    }
                     v = queue.next() => match v {
                         Some(f) => {
                             writer.write_frame(&f).await?;
@@ -364,6 +387,7 @@ async fn run_session(
         let key = key.clone();
         let client_stats = client_stats.clone();
         let ctrl_seq = ctrl_seq.clone();
+        let volume = volume.clone();
         tokio::spawn(async move {
             loop {
                 // The client pings every 250 ms; silence means the cable was
@@ -398,6 +422,11 @@ async fn run_session(
                     }
                     Msg::KeyframeRequest(_) => key(),
                     Msg::ClientStats(s) => *client_stats.lock().unwrap() = Some(s),
+                    Msg::AudioVolume(v) => {
+                        if let Some(sync) = &volume {
+                            sync.tablet_reports(v.percent);
+                        }
+                    }
                     Msg::SessionStop(s) => return Ok::<_, anyhow::Error>(s.reason),
                     other => tracing::debug!(?other, "ignoring control message"),
                 }
@@ -416,6 +445,8 @@ async fn run_session(
         ),
         None => None,
     };
+    // Often enough that a slider being dragged is heard to move.
+    let mut volume_tick = tokio::time::interval(Duration::from_millis(100));
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut reports: u64 = 0;
     tick.tick().await;
@@ -438,6 +469,13 @@ async fn run_session(
                 Err(e) => End::ClientLeft(format!("writer panicked: {e}")),
             },
             _ = tokio::signal::ctrl_c() => break End::Interrupted,
+            _ = volume_tick.tick(), if volume.is_some() => {
+                if let Some(percent) = volume.as_ref().and_then(|v| v.changed()) {
+                    let _ = ctrl_tx.try_send(ctrl(Msg::AudioVolume(AudioVolume {
+                        percent: percent.into(),
+                    })));
+                }
+            }
             _ = tick.tick() => {
                 let line = metrics.report(&queue, client_stats.lock().unwrap().as_ref(), &source_info_json(&si));
                 status::write_streaming(&hello.device_id, &line);
@@ -485,6 +523,7 @@ async fn run_session(
 
     // ---- teardown --------------------------------------------------------
     source.stop();
+    drop(audio_feed);
     if !matches!(end, End::ClientLeft(_)) {
         let reason = match end {
             End::CaptureLost => "screen capture stopped",

@@ -7,9 +7,12 @@ import android.view.Surface
 import dev.setu.client.protocol.Channel
 import dev.setu.client.protocol.Frame
 import dev.setu.client.protocol.FrameReader
+import dev.setu.client.audio.MediaVolume
+import dev.setu.client.audio.PcmPlayer
 import dev.setu.client.protocol.FrameWriter
 import dev.setu.client.video.DecoderStats
 import dev.setu.client.video.MediaCodecDecoder
+import dev.setu.protocol.v1.AudioVolume
 import dev.setu.protocol.v1.ClientCapabilities
 import dev.setu.protocol.v1.ClientStats
 import dev.setu.protocol.v1.Codec
@@ -56,7 +59,7 @@ data class DisplayInfo(val width: Int, val height: Int, val refreshMilliHz: Int,
  * the decoder's own HandlerThread. The video Surface comes and goes with the
  * UI and is attached via [attachSurface]/[detachSurface].
  */
-class ClientSession(private val display: DisplayInfo) {
+class ClientSession(private val display: DisplayInfo, private val volume: MediaVolume) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow<SessionState>(SessionState.Idle)
     val state: StateFlow<SessionState> = _state
@@ -68,6 +71,10 @@ class ClientSession(private val display: DisplayInfo) {
     /** True once the current session has shown its first picture. */
     private val _hasPicture = MutableStateFlow(false)
     val hasPicture: StateFlow<Boolean> = _hasPicture
+
+    /** True once the current session has sent any of the computer's sound. */
+    private val _hasSound = MutableStateFlow(false)
+    val hasSound: StateFlow<Boolean> = _hasSound
 
     init {
         stats.onFirstDecode = { _hasPicture.value = true }
@@ -88,6 +95,11 @@ class ClientSession(private val display: DisplayInfo) {
     /** Touches are written off the UI thread, in order. */
     private val inputThread = Executors.newSingleThreadExecutor()
     private val clock = ClockSync()
+    /** The computer's sound, if the host sends it. */
+    private val sound = PcmPlayer()
+    /** The level the host knows of; null until reported (guarded by volumeLock). */
+    private var reportedVolume: Int? = null
+    private val volumeLock = Any()
     private var job: Job? = null
 
     /** Outgoing connection (manual address, e.g. over Wi-Fi). */
@@ -109,6 +121,10 @@ class ClientSession(private val display: DisplayInfo) {
         stats.reset()
         _snapshot.value = null
         _hasPicture.value = false
+        _hasSound.value = false
+        synchronized(volumeLock) { reportedVolume = null }
+        // Not yet known whether this host takes volume reports.
+        config = null
         _state.value = SessionState.Connecting(target)
         job = scope.launch {
             try {
@@ -134,6 +150,7 @@ class ClientSession(private val display: DisplayInfo) {
         Log.w(TAG, "session ended: $reason")
         closeTransport()
         releaseDecoder()
+        sound.stop()
         _state.value = SessionState.Failed(reason)
     }
 
@@ -144,6 +161,7 @@ class ClientSession(private val display: DisplayInfo) {
         job = null
         closeTransport()
         releaseDecoder()
+        sound.stop()
         _state.value = SessionState.Idle
     }
 
@@ -197,6 +215,7 @@ class ClientSession(private val display: DisplayInfo) {
             .setDisplayHeight(display.height)
             .setDisplayRefreshMillihz(display.refreshMilliHz)
             .setDensityDpi(display.densityDpi)
+            .setAudio(true)
         for (d in MediaCodecDecoder.describeAvcDecoders()) {
             caps.addDecoders(
                 DecoderInfo.newBuilder()
@@ -232,6 +251,10 @@ class ClientSession(private val display: DisplayInfo) {
                     stats.recordReceive(f.payload.size, latency)
                     feedOrPreroll(f.payload, f.header.captureTsUs, f.header.isKeyframe)
                 }
+                Channel.AUDIO -> {
+                    _hasSound.value = true
+                    sound.play(f.payload)
+                }
                 Channel.CONTROL -> handleControl(ControlMessage.parseFrom(f.payload), target)
                 Channel.TELEMETRY, Channel.INPUT -> Unit // not used by the host in M1
             }
@@ -247,6 +270,11 @@ class ClientSession(private val display: DisplayInfo) {
                 releaseDecoder()
                 maybeStartDecoder()
                 _state.value = SessionState.Streaming(target, msg.videoConfig)
+            }
+            ControlMessage.MsgCase.AUDIO_VOLUME -> synchronized(volumeLock) {
+                volume.percent = msg.audioVolume.percent
+                // The tablet's steps are coarse; this is not a change to report.
+                reportedVolume = volume.percent
             }
             ControlMessage.MsgCase.PONG -> clock.onPong(msg.pong.t0Us, msg.pong.t1Us, nowUs())
             ControlMessage.MsgCase.SESSION_STOP -> throw IllegalStateException("host stopped: ${msg.sessionStop.reason}")
@@ -332,8 +360,22 @@ class ClientSession(private val display: DisplayInfo) {
                     )
                 }
             }
+            reportVolume()
             tick++
             delay(250)
+        }
+    }
+
+    /** Tell the host the volume at the start, and when it is changed here. */
+    private fun reportVolume() {
+        if (config?.audioVolume != true) return
+        synchronized(volumeLock) {
+            val now = volume.percent
+            if (now == reportedVolume) return
+            runCatching {
+                sendControl(ControlMessage.newBuilder().setAudioVolume(AudioVolume.newBuilder().setPercent(now)).build())
+                reportedVolume = now
+            }
         }
     }
 

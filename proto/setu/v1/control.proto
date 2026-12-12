@@ -42,6 +42,8 @@ message ClientCapabilities {
   uint32 display_height = 3;
   uint32 display_refresh_millihz = 4;
   uint32 density_dpi = 5;
+  // The client plays the Audio channel. The host sends sound only if so.
+  bool audio = 6;
 }
 
 message VideoConfig {
@@ -54,6 +56,15 @@ message VideoConfig {
   // The host accepts TouchEvent frames on the Input channel. Hosts before
   // touch support leave it false, so clients keep taps to themselves.
   bool touch = 7;
+  // The host sends sound and understands AudioVolume. Clients must not send
+  // that message otherwise: a host that doesn't know it ends the session.
+  bool audio_volume = 8;
+}
+
+// The tablet's media volume. Host → client sets it; client → host reports it
+// when a session starts and when it is changed on the tablet.
+message AudioVolume {
+  uint32 percent = 1;
 }
 
 message KeyframeRequest {}
@@ -114,5 +125,6 @@ message ControlMessage {
     Pong pong = 7;
     ClientStats client_stats = 8;
     SessionStop session_stop = 9;
+    AudioVolume audio_volume = 10;
   }
 }
