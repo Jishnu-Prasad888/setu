@@ -2,10 +2,16 @@
 //! live stats. It controls the `setu` binary (`setu start` / `setu stop`)
 //! and reads `$XDG_RUNTIME_DIR/setu/status.json`, which setu rewrites every
 //! second; it never touches the stream itself.
+//!
+//! It also adds "Setu" to the app launcher. That entry runs `setu-tray
+//! --show`, which says in a notification where Setu went. Only one tray runs
+//! at a time.
 
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
 use ksni::{Category, Status, Tray, TrayMethods};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -54,6 +60,8 @@ struct SetuTray {
     state: State,
     /// The login autostart entry exists.
     autostart: bool,
+    /// Start setu with the tablet working as a touchscreen.
+    touch: bool,
     /// Set when the last Start/Stop could not be launched.
     notice: Option<String>,
 }
@@ -109,7 +117,7 @@ impl Tray for SetuTray {
                 label: "Start".into(),
                 icon_name: "media-playback-start-symbolic".into(),
                 enabled: !self.running(),
-                activate: Box::new(|t: &mut Self| match launch(&["start"]) {
+                activate: Box::new(|t: &mut Self| match launch(start_args(t.touch)) {
                     Ok(pid) => {
                         START_PID.store(pid, Ordering::SeqCst);
                         t.notice = None;
@@ -143,6 +151,26 @@ impl Tray for SetuTray {
             .into(),
         );
         m.push(MenuItem::Separator);
+        m.push(
+            CheckmarkItem {
+                // It only takes effect at Start; say so while setu runs.
+                label: if self.running() {
+                    "Use tablet touchscreen (from next Start)".into()
+                } else {
+                    "Use tablet touchscreen".into()
+                },
+                checked: self.touch,
+                activate: Box::new(|t: &mut Self| {
+                    match set_touch(!t.touch) {
+                        Ok(()) => t.notice = None,
+                        Err(e) => t.notice = Some(format!("touch setting: {e}")),
+                    }
+                    t.touch = touch_enabled();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         m.push(
             CheckmarkItem {
                 label: "Start tray at login".into(),
@@ -361,6 +389,45 @@ fn set_autostart(on: bool) -> Result<(), String> {
     write_autostart(&config, on, &exec).map_err(|e| e.to_string())
 }
 
+/// Exists while touch is switched off, so that it is on by default.
+fn touch_off_file(config: &std::path::Path) -> PathBuf {
+    config.join("setu").join("tray-touch-off")
+}
+
+fn touch_on(config: &std::path::Path) -> bool {
+    !touch_off_file(config).exists()
+}
+
+fn write_touch(config: &std::path::Path, on: bool) -> std::io::Result<()> {
+    let file = touch_off_file(config);
+    if on {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    } else {
+        std::fs::create_dir_all(file.parent().expect("file has a parent"))?;
+        std::fs::write(&file, b"")
+    }
+}
+
+fn touch_enabled() -> bool {
+    config_dir().is_none_or(|c| touch_on(&c))
+}
+
+fn set_touch(on: bool) -> Result<(), String> {
+    let config = config_dir().ok_or("no config directory")?;
+    write_touch(&config, on).map_err(|e| e.to_string())
+}
+
+fn start_args(touch: bool) -> &'static [&'static str] {
+    if touch {
+        &["start"]
+    } else {
+        &["start", "--no-touch"]
+    }
+}
+
 /// The first run turns login autostart on once. Switching it off in the
 /// menu sticks, because the marker file is never removed.
 fn first_run_autostart() {
@@ -444,8 +511,109 @@ fn parse_state(text: &str, now: u64, pid_alive: impl Fn(u64) -> bool) -> State {
     }
 }
 
+/// `$XDG_DATA_HOME` (default `~/.local/share`).
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+}
+
+fn launcher_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Setu\n\
+         Comment=Use your tablet as a second screen\n\
+         Exec={exec} --show\nIcon=video-display\nTerminal=false\n\
+         Categories=Utility;\nKeywords=tablet;display;monitor;screen;touch;\n"
+    )
+}
+
+/// Put "Setu" in the app launcher. An entry whose program still exists is
+/// left alone, so a build run from elsewhere doesn't take it over.
+fn write_launcher(data: &std::path::Path, exec: &str) -> std::io::Result<()> {
+    let file = data.join("applications").join("setu.desktop");
+    let current = std::fs::read_to_string(&file).unwrap_or_default();
+    let works = current
+        .lines()
+        .find_map(|l| l.strip_prefix("Exec="))
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|p| std::path::Path::new(p).exists());
+    if works {
+        return Ok(());
+    }
+    std::fs::create_dir_all(file.parent().expect("file has a parent"))?;
+    std::fs::write(&file, launcher_entry(exec))
+}
+
+/// Held for as long as this tray runs; `None` if another one holds it.
+fn single_instance(path: &std::path::Path) -> Option<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    // SAFETY: flock on a descriptor we own; released when it is closed.
+    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    taken.then_some(file)
+}
+
+async fn notify(body: &str) {
+    let send = async {
+        let bus = zbus::Connection::session().await?;
+        bus.call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(
+                "Setu",
+                0u32,
+                "video-display",
+                "Setu lives in the tray",
+                body,
+                Vec::<&str>::new(),
+                HashMap::<&str, zbus::zvariant::Value>::new(),
+                8000i32,
+            ),
+        )
+        .await?;
+        zbus::Result::Ok(())
+    };
+    if let Err(e) = send.await {
+        eprintln!("setu-tray: could not show a notification: {e}");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let show = match args.as_slice() {
+        [] => false,
+        [a] if a == "--show" => true,
+        _ => {
+            println!(
+                "setu-tray: panel icon for setu.\n\n\
+                 --show  also say in a notification where the icon is"
+            );
+            return;
+        }
+    };
+    let lock_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let Some(_lock) = single_instance(&lock_dir.join("setu-tray.lock")) else {
+        if show {
+            notify("It's already running: click its icon in the top bar to start or stop it.")
+                .await;
+        }
+        return;
+    };
+    if let (Some(data), Some(exec)) = (data_dir(), exec_line())
+        && let Err(e) = write_launcher(&data, &exec)
+    {
+        eprintln!("setu-tray: could not add Setu to the app launcher: {e}");
+    }
     first_run_autostart();
     // At login the panel's tray service may not be up yet: keep trying.
     let mut attempt = 0;
@@ -453,6 +621,7 @@ async fn main() {
         let tray = SetuTray {
             state: read_state(),
             autostart: autostart_enabled(),
+            touch: touch_enabled(),
             notice: None,
         };
         match tray.spawn().await {
@@ -468,6 +637,9 @@ async fn main() {
             }
         }
     };
+    if show {
+        notify("Click its icon in the top bar, then choose Start.").await;
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // What the tray currently shows; D-Bus is only touched when it changes.
     let mut shown = State::Stopped;
@@ -575,10 +747,55 @@ mod tests {
     }
 
     #[test]
+    fn touch_is_on_until_switched_off() {
+        let c = temp_config("touch");
+        assert!(touch_on(&c));
+        write_touch(&c, true).unwrap(); // already on: not an error
+        write_touch(&c, false).unwrap();
+        assert!(!touch_on(&c));
+        write_touch(&c, true).unwrap();
+        assert!(touch_on(&c));
+        assert_eq!(start_args(true), ["start"]);
+        assert_eq!(start_args(false), ["start", "--no-touch"]);
+        let _ = std::fs::remove_dir_all(&c);
+    }
+
+    #[test]
+    fn launcher_entry_is_kept_while_its_program_exists() {
+        let d = temp_config("launcher");
+        let entry = || std::fs::read_to_string(d.join("applications/setu.desktop")).unwrap();
+        write_launcher(&d, "/bin/sh").unwrap();
+        assert!(entry().contains("Name=Setu\n"));
+        assert!(entry().contains("Exec=/bin/sh --show\n"));
+        write_launcher(&d, "/somewhere/else").unwrap();
+        assert!(entry().contains("Exec=/bin/sh --show\n"));
+        std::fs::write(
+            d.join("applications/setu.desktop"),
+            launcher_entry("/gone/setu-tray"),
+        )
+        .unwrap();
+        write_launcher(&d, "/bin/sh").unwrap();
+        assert!(entry().contains("Exec=/bin/sh --show\n"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_one_tray_at_a_time() {
+        let path = temp_config("lock").with_extension("lock");
+        let first = single_instance(&path);
+        assert!(first.is_some());
+        assert!(single_instance(&path).is_none());
+        drop(first);
+        assert!(single_instance(&path).is_some());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn menu_enables_start_or_stop() {
         let mut t = SetuTray {
             state: State::Stopped,
             autostart: false,
+            touch: true,
             notice: None,
         };
         assert!(!t.running());
