@@ -9,6 +9,7 @@
 //!  4. Remove the tablet display and restore the laptop screen to 0,0.
 
 use crate::cosmic::Output;
+use crate::status;
 use crate::vout::{self, Side};
 use crate::{StreamArgs, host};
 use anyhow::{Result, bail};
@@ -39,6 +40,7 @@ pub struct StartArgs {
 }
 
 pub async fn run(mut a: StartArgs) -> Result<()> {
+    status::set_mode("start");
     // 1920x1080 unless --size; with --fit, start there and switch to the
     // best match for each device's screen when it connects.
     let auto_size = a.fit;
@@ -50,6 +52,8 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
     let (w, h) = a.stream.size();
     let side = a.side;
     let scale = a.scale;
+    let _status = status::Guard;
+    status::write_state("starting");
     if !(0.5..=4.0).contains(&scale) {
         bail!("--scale must be between 0.5 and 4");
     }

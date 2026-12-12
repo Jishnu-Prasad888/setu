@@ -6,6 +6,7 @@ members = [
     "crates/bridge-capture",
     "crates/bridge-encoder",
     "crates/bridge-cli",
+    "crates/setu-tray",
     "crates/compositor-api",
 ]
 

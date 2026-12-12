@@ -6,6 +6,7 @@ mod doctor;
 mod host;
 #[cfg(feature = "gstreamer")]
 mod start;
+mod status;
 mod tether;
 mod vout;
 

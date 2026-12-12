@@ -2,6 +2,7 @@
 //! metrics. Sessions are served one at a time (single client in M1).
 
 use crate::StreamArgs;
+use crate::status;
 use crate::tether;
 use anyhow::{Context, Result, anyhow, bail};
 use bridge_encoder::{AuSink, EncodedAu, VideoSource, monotonic_us};
@@ -57,7 +58,9 @@ pub async fn serve(
     let deadline = args
         .duration_secs
         .map(|s| Instant::now() + Duration::from_secs(s));
+    let _status = status::Guard;
     loop {
+        status::write_state("waiting");
         // Where to listen: an explicit --listen, or the USB-tethering link
         // (waits until the tablet is plugged in with tethering on).
         let (addr, link) = match args.listen {
@@ -159,6 +162,7 @@ pub async fn serve(
                 break;
             }
             info!("waiting for the tablet to reconnect");
+            status::write_state("waiting");
         }
     }
 }
@@ -219,6 +223,7 @@ async fn run_session(
         .await
         .map_err(|_| anyhow!("handshake timed out"))??;
     info!("{} connected", hello.device_id);
+    status::write_state("streaming");
     tracing::debug!(software = %hello.software, "client hello");
     log_caps(&caps);
 
@@ -406,6 +411,7 @@ async fn run_session(
             _ = tokio::signal::ctrl_c() => break End::Interrupted,
             _ = tick.tick() => {
                 let line = metrics.report(&queue, client_stats.lock().unwrap().as_ref(), &source_info_json(&si));
+                status::write_streaming(&hello.device_id, &line);
                 // Every second in debug logs; a summary every 10 s otherwise
                 // (--metrics has the full per-second data).
                 reports += 1;

@@ -1,0 +1,589 @@
+//! `setu-tray`: a panel tray icon for setu. Right-click for Start, Stop and
+//! live stats. It controls the `setu` binary (`setu start` / `setu stop`)
+//! and reads `$XDG_RUNTIME_DIR/setu/status.json`, which setu rewrites every
+//! second; it never touches the stream itself.
+
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+use ksni::{Category, Status, Tray, TrayMethods};
+use serde_json::Value;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Pid of the `setu start` this tray launched most recently; while it is
+/// alive and has no status file yet, the tray shows "starting".
+static START_PID: AtomicU32 = AtomicU32::new(0);
+
+/// A streaming status older than this means setu stopped updating it.
+const STALE_MS: u64 = 4_000;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum State {
+    #[default]
+    Stopped,
+    /// Creating the tablet screen / choosing the screen to share.
+    Starting,
+    /// Running, no tablet connected yet.
+    Waiting,
+    Streaming(Box<Live>),
+    /// Streaming, but setu hasn't reported for a few seconds.
+    Stalled,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Live {
+    device: String,
+    source_fps: f64,
+    sent_fps: f64,
+    sent_mbps: f64,
+    encode_ms: Option<f64>,
+    queue_depth: u64,
+    queue_max: u64,
+    dropped: u64,
+    forced_idr: u64,
+    rx_fps: Option<f64>,
+    decode_fps: Option<f64>,
+    decode_ms: Option<f64>,
+    latency_ms: Option<f64>,
+    client_dropped: Option<u64>,
+}
+
+struct SetuTray {
+    state: State,
+    /// The login autostart entry exists.
+    autostart: bool,
+    /// Set when the last Start/Stop could not be launched.
+    notice: Option<String>,
+}
+
+impl SetuTray {
+    fn running(&self) -> bool {
+        !matches!(self.state, State::Stopped)
+    }
+}
+
+impl Tray for SetuTray {
+    const MENU_ON_ACTIVATE: bool = true;
+
+    fn id(&self) -> String {
+        "setu-tray".into()
+    }
+
+    fn category(&self) -> Category {
+        Category::ApplicationStatus
+    }
+
+    fn title(&self) -> String {
+        format!("Setu: {}", headline(&self.state))
+    }
+
+    fn icon_name(&self) -> String {
+        "video-display-symbolic".into()
+    }
+
+    fn status(&self) -> Status {
+        Status::Active
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: format!("Setu: {}", headline(&self.state)),
+            description: match &self.state {
+                State::Streaming(l) => format!("{:.0} fps, {:.1} Mb/s", l.sent_fps, l.sent_mbps),
+                _ => String::new(),
+            },
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let mut m: Vec<MenuItem<Self>> = vec![label(headline(&self.state))];
+        if let Some(n) = &self.notice {
+            m.push(label(n.clone()));
+        }
+        m.push(MenuItem::Separator);
+        m.push(
+            StandardItem {
+                label: "Start".into(),
+                icon_name: "media-playback-start-symbolic".into(),
+                enabled: !self.running(),
+                activate: Box::new(|t: &mut Self| match launch(&["start"]) {
+                    Ok(pid) => {
+                        START_PID.store(pid, Ordering::SeqCst);
+                        t.notice = None;
+                        t.state = State::Starting;
+                    }
+                    Err(e) => t.notice = Some(e),
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            StandardItem {
+                label: "Stop".into(),
+                icon_name: "media-playback-stop-symbolic".into(),
+                enabled: self.running(),
+                activate: Box::new(|t: &mut Self| {
+                    t.notice = launch(&["stop"]).err();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            SubMenu {
+                label: "Stats".into(),
+                icon_name: "utilities-system-monitor-symbolic".into(),
+                submenu: stats_items(&self.state),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(MenuItem::Separator);
+        m.push(
+            CheckmarkItem {
+                label: "Start tray at login".into(),
+                checked: self.autostart,
+                activate: Box::new(|t: &mut Self| {
+                    match set_autostart(!t.autostart) {
+                        Ok(()) => t.notice = None,
+                        Err(e) => t.notice = Some(format!("autostart: {e}")),
+                    }
+                    t.autostart = autostart_enabled();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            StandardItem {
+                label: "Quit tray (leaves Setu running)".into(),
+                icon_name: "application-exit-symbolic".into(),
+                activate: Box::new(|_| std::process::exit(0)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m
+    }
+}
+
+fn label(text: String) -> MenuItem<SetuTray> {
+    StandardItem {
+        label: text,
+        enabled: false,
+        ..Default::default()
+    }
+    .into()
+}
+
+fn headline(s: &State) -> String {
+    match s {
+        State::Stopped => "stopped".into(),
+        State::Starting => "starting…".into(),
+        State::Waiting => "waiting for the tablet".into(),
+        State::Streaming(l) if l.device.is_empty() => format!("streaming, {:.0} fps", l.sent_fps),
+        State::Streaming(l) => format!("streaming to {}, {:.0} fps", l.device, l.sent_fps),
+        State::Stalled => "no updates from setu".into(),
+    }
+}
+
+fn ms(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.1} ms"))
+        .unwrap_or_else(|| "n/a".into())
+}
+
+fn fps(v: Option<f64>) -> String {
+    v.map(|x| format!("{x:.0} fps"))
+        .unwrap_or_else(|| "n/a".into())
+}
+
+fn stats_items(s: &State) -> Vec<MenuItem<SetuTray>> {
+    let State::Streaming(l) = s else {
+        return vec![label("Not streaming".into())];
+    };
+    vec![
+        label(format!("Captured: {:.0} fps", l.source_fps)),
+        label(format!(
+            "Sent: {:.0} fps, {:.1} Mb/s",
+            l.sent_fps, l.sent_mbps
+        )),
+        label(format!("Encode: {}", ms(l.encode_ms))),
+        label(format!(
+            "Queue: {}/{}, dropped {}, forced keyframes {}",
+            l.queue_depth, l.queue_max, l.dropped, l.forced_idr
+        )),
+        MenuItem::Separator,
+        label(format!("Tablet received: {}", fps(l.rx_fps))),
+        label(format!("Tablet decoded: {}", fps(l.decode_fps))),
+        label(format!("Decode: {}", ms(l.decode_ms))),
+        label(format!("Capture to screen: {}", ms(l.latency_ms))),
+        label(format!(
+            "Tablet dropped: {}",
+            l.client_dropped.map_or("n/a".into(), |d| d.to_string())
+        )),
+    ]
+}
+
+/// Where `setu` lives: next to this binary, else on PATH.
+fn setu_binary() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("setu")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| "setu".into())
+}
+
+/// Run `setu <args>` detached (its own session, so quitting the tray
+/// doesn't take it down). Output goes to `$XDG_STATE_HOME/setu/tray.log`.
+/// stdin is not a terminal, so setu asks for the admin password with a
+/// graphical prompt (pkexec).
+fn launch(args: &[&str]) -> Result<u32, String> {
+    let log = log_path()
+        .and_then(|p| {
+            std::fs::create_dir_all(p.parent()?).ok()?;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+                .ok()
+        })
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let log2 = log_clone(&log);
+    let mut cmd = Command::new(setu_binary());
+    cmd.args(args).stdin(Stdio::null()).stdout(log).stderr(log2);
+    // SAFETY: setsid is async-signal-safe and only detaches the child.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|mut child| {
+            let pid = child.id();
+            // Reap it in the background so it never lingers as a zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            pid
+        })
+        .map_err(|e| format!("could not run setu {}: {e}", args.join(" ")))
+}
+
+fn log_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("setu").join("tray.log"))
+}
+
+/// A second handle to the same log, for stderr.
+fn log_clone(s: &Stdio) -> Stdio {
+    // Stdio has no clone; reopen the file instead.
+    let _ = s;
+    log_path()
+        .and_then(|p| std::fs::OpenOptions::new().append(true).open(p).ok())
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null)
+}
+
+/// `$XDG_CONFIG_HOME` (default `~/.config`).
+fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
+fn autostart_file(config: &std::path::Path) -> PathBuf {
+    config.join("autostart").join("setu-tray.desktop")
+}
+
+fn desktop_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=Setu tray\n\
+         Comment=Tray icon to start, stop and monitor Setu\n\
+         Exec={exec}\nIcon=video-display\nTerminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+/// True if the autostart entry exists and isn't switched off with `Hidden=true`.
+fn autostart_on(config: &std::path::Path) -> bool {
+    std::fs::read_to_string(autostart_file(config)).is_ok_and(|t| {
+        !t.lines()
+            .any(|l| l.trim().eq_ignore_ascii_case("Hidden=true"))
+    })
+}
+
+fn write_autostart(config: &std::path::Path, on: bool, exec: &str) -> std::io::Result<()> {
+    let file = autostart_file(config);
+    if on {
+        std::fs::create_dir_all(file.parent().expect("file has a parent"))?;
+        std::fs::write(&file, desktop_entry(exec))
+    } else {
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn autostart_enabled() -> bool {
+    config_dir().is_some_and(|c| autostart_on(&c))
+}
+
+/// The tray's own path for the `Exec` key. Paths with spaces or quoting
+/// characters would need escaping, so those are refused.
+fn exec_line() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let s = exe.to_str()?;
+    if s.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '%'))
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn set_autostart(on: bool) -> Result<(), String> {
+    let config = config_dir().ok_or("no config directory")?;
+    let exec = if on {
+        exec_line().ok_or("the tray's path has spaces or special characters")?
+    } else {
+        String::new()
+    };
+    write_autostart(&config, on, &exec).map_err(|e| e.to_string())
+}
+
+/// The first run turns login autostart on once. Switching it off in the
+/// menu sticks, because the marker file is never removed.
+fn first_run_autostart() {
+    let Some(marker) = log_path().map(|p| p.with_file_name("tray-first-run")) else {
+        return;
+    };
+    if marker.exists() {
+        return;
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::write(&marker, b"").is_ok() && !autostart_enabled() {
+        let _ = set_autostart(true);
+    }
+}
+
+fn status_path() -> Option<PathBuf> {
+    Some(
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)?
+            .join("setu")
+            .join("status.json"),
+    )
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Current state from the status file; a missing file or a dead pid means
+/// setu isn't running.
+fn read_state() -> State {
+    let Some(text) = status_path().and_then(|p| std::fs::read_to_string(p).ok()) else {
+        return State::Stopped;
+    };
+    parse_state(&text, now_ms(), pid_alive)
+}
+
+fn pid_alive(pid: u64) -> bool {
+    pid != 0 && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn parse_state(text: &str, now: u64, pid_alive: impl Fn(u64) -> bool) -> State {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return State::Stopped;
+    };
+    if !v["pid"].as_u64().is_some_and(&pid_alive) {
+        return State::Stopped;
+    }
+    match v["state"].as_str() {
+        Some("starting") => State::Starting,
+        Some("waiting") => State::Waiting,
+        Some("streaming") => {
+            if now.saturating_sub(v["ts_ms"].as_u64().unwrap_or(0)) > STALE_MS {
+                return State::Stalled;
+            }
+            let s = &v["stats"];
+            let c = &s["client"];
+            State::Streaming(Box::new(Live {
+                device: v["device"].as_str().unwrap_or("").to_string(),
+                source_fps: s["source_fps"].as_f64().unwrap_or(0.0),
+                sent_fps: s["sent_fps"].as_f64().unwrap_or(0.0),
+                sent_mbps: s["sent_mbps"].as_f64().unwrap_or(0.0),
+                encode_ms: s["encode_ms_p50"].as_f64(),
+                queue_depth: s["queue"]["depth"].as_u64().unwrap_or(0),
+                queue_max: s["queue"]["max_depth_seen"].as_u64().unwrap_or(0),
+                dropped: s["queue"]["dropped"].as_u64().unwrap_or(0),
+                forced_idr: s["keyframes_forced"].as_u64().unwrap_or(0),
+                rx_fps: c["receive_fps"].as_f64(),
+                decode_fps: c["decode_fps"].as_f64(),
+                decode_ms: c["decode_ms_p50"].as_f64(),
+                latency_ms: c["capture_to_rx_ms_p50"].as_f64(),
+                client_dropped: c["dropped"].as_u64(),
+            }))
+        }
+        _ => State::Stopped,
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    first_run_autostart();
+    // At login the panel's tray service may not be up yet: keep trying.
+    let mut attempt = 0;
+    let handle = loop {
+        let tray = SetuTray {
+            state: read_state(),
+            autostart: autostart_enabled(),
+            notice: None,
+        };
+        match tray.spawn().await {
+            Ok(h) => break h,
+            Err(e) if attempt < 30 => {
+                attempt += 1;
+                eprintln!("setu-tray: waiting for the panel's tray ({e})");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => {
+                eprintln!("setu-tray: could not create the tray icon: {e}");
+                std::process::exit(1);
+            }
+        }
+    };
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // What the tray currently shows; D-Bus is only touched when it changes.
+    let mut shown = State::Stopped;
+    let mut shown_autostart = autostart_enabled();
+    loop {
+        tick.tick().await;
+        let mut new = read_state();
+        // After a Start click there is no status file until setu gets going
+        // (password prompt, screen picker). Show "starting" while the
+        // process we launched is still alive.
+        let launching =
+            new == State::Stopped && pid_alive(u64::from(START_PID.load(Ordering::SeqCst)));
+        if launching {
+            new = State::Starting;
+        }
+        let failed_start = shown == State::Starting && new == State::Stopped;
+        let autostart = autostart_enabled();
+        if autostart != shown_autostart {
+            shown_autostart = autostart;
+            let _ = handle
+                .update(move |t: &mut SetuTray| t.autostart = autostart)
+                .await;
+        }
+        if new == shown && !failed_start {
+            continue;
+        }
+        shown = new.clone();
+        let _ = handle
+            .update(move |t: &mut SetuTray| {
+                t.state = new;
+                t.notice = failed_start
+                    .then(|| "setu start ended; see ~/.local/state/setu/tray.log".to_string());
+            })
+            .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STREAMING: &str = r#"{"pid":42,"ts_ms":10000,"mode":"start","state":"streaming","device":"Tab S7",
+        "stats":{"source_fps":46.0,"sent_fps":45.0,"sent_mbps":4.8,"encode_ms_p50":3.3,
+        "keyframes_forced":1,"queue":{"depth":0,"max_depth_seen":1,"dropped":2},
+        "client":{"receive_fps":44.0,"decode_fps":43.0,"decode_ms_p50":18.9,"capture_to_rx_ms_p50":15.2,"dropped":0}}}"#;
+
+    #[test]
+    fn dead_pid_or_garbage_is_stopped() {
+        assert_eq!(parse_state(STREAMING, 10_500, |_| false), State::Stopped);
+        assert_eq!(parse_state("not json", 0, |_| true), State::Stopped);
+        assert_eq!(parse_state("{}", 0, |_| true), State::Stopped);
+    }
+
+    #[test]
+    fn simple_states() {
+        let w = r#"{"pid":1,"ts_ms":0,"state":"waiting"}"#;
+        assert_eq!(parse_state(w, 99_999, |_| true), State::Waiting);
+        let s = r#"{"pid":1,"ts_ms":0,"state":"starting"}"#;
+        assert_eq!(parse_state(s, 99_999, |_| true), State::Starting);
+    }
+
+    #[test]
+    fn streaming_parses_stats_and_goes_stale() {
+        let State::Streaming(l) = parse_state(STREAMING, 10_500, |p| p == 42) else {
+            panic!("expected streaming");
+        };
+        assert_eq!(l.device, "Tab S7");
+        assert_eq!(l.sent_fps, 45.0);
+        assert_eq!(l.queue_max, 1);
+        assert_eq!(l.dropped, 2);
+        assert_eq!(l.latency_ms, Some(15.2));
+        assert_eq!(parse_state(STREAMING, 20_000, |_| true), State::Stalled);
+    }
+
+    fn temp_config(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("setu-tray-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn autostart_can_be_enabled_and_disabled() {
+        let c = temp_config("toggle");
+        assert!(!autostart_on(&c));
+        write_autostart(&c, true, "/home/u/.local/bin/setu-tray").unwrap();
+        assert!(autostart_on(&c));
+        let text = std::fs::read_to_string(autostart_file(&c)).unwrap();
+        assert!(text.contains("Exec=/home/u/.local/bin/setu-tray\n"));
+        assert!(text.starts_with("[Desktop Entry]\n"));
+        write_autostart(&c, false, "").unwrap();
+        assert!(!autostart_on(&c));
+        write_autostart(&c, false, "").unwrap(); // already off: not an error
+        let _ = std::fs::remove_dir_all(&c);
+    }
+
+    #[test]
+    fn hidden_entry_counts_as_off() {
+        let c = temp_config("hidden");
+        write_autostart(&c, true, "/x/setu-tray").unwrap();
+        let f = autostart_file(&c);
+        let t = std::fs::read_to_string(&f).unwrap();
+        std::fs::write(&f, format!("{t}Hidden=true\n")).unwrap();
+        assert!(!autostart_on(&c));
+        let _ = std::fs::remove_dir_all(&c);
+    }
+
+    #[test]
+    fn menu_enables_start_or_stop() {
+        let mut t = SetuTray {
+            state: State::Stopped,
+            autostart: false,
+            notice: None,
+        };
+        assert!(!t.running());
+        t.state = State::Waiting;
+        assert!(t.running());
+        assert!(stats_items(&State::Waiting).len() == 1);
+    }
+}

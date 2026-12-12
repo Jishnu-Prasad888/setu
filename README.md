@@ -25,8 +25,9 @@ sudo apt install gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.
 Then install the binary:
 
 ```sh
-tar xzf setu-v0.1.1-linux-x86_64.tar.gz
-install -Dm755 setu-v0.1.1-linux-x86_64/setu ~/.local/bin/setu
+tar xzf setu-v0.1.3-linux-x86_64.tar.gz
+install -Dm755 setu-v0.1.3-linux-x86_64/setu ~/.local/bin/setu
+install -Dm755 setu-v0.1.3-linux-x86_64/setu-tray ~/.local/bin/setu-tray   # optional: panel icon
 setu doctor        # checks desktop, screen sharing, encoders, USB tethering
 ```
 
@@ -51,6 +52,20 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The computer finds the device on the USB link and connects to it, with no address to type. This works whether or not the device is also on Wi-Fi.
 
 `setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0, without asking for the password again. If `setu` is killed or crashes, the tablet screen is removed anyway. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
+
+## Tray icon
+
+`setu-tray` puts Setu in the top panel (any desktop with a status-notifier tray, including COSMIC). Click or right-click the icon for **Start**, **Stop** and **Stats** (capture/send fps, bitrate, encode time, queue, and what the tablet receives, decodes and drops). Start and Stop run `setu start` and `setu stop`, and the admin password is asked for in a graphical prompt. Quitting the tray leaves a running Setu alone.
+
+The first time it runs, the tray adds itself to your login items (`~/.config/autostart/setu-tray.desktop`). Untick **Start tray at login** in its menu to remove that; it stays off afterwards.
+
+```sh
+cargo build --release -p setu-tray
+install -Dm755 target/release/setu-tray ~/.local/bin/setu-tray
+setu-tray &
+```
+
+The tray reads `$XDG_RUNTIME_DIR/setu/status.json`, which `setu` rewrites every second while it runs. Output of the commands it starts goes to `~/.local/state/setu/tray.log`. The release tarball includes both programs.
 
 ## Troubleshooting
 

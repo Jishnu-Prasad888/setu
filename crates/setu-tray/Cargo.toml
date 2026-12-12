@@ -1,0 +1,15 @@
+[package]
+name = "setu-tray"
+version.workspace = true
+edition.workspace = true
+description = "Tray icon for setu: start, stop and live stats from the panel"
+
+[[bin]]
+name = "setu-tray"
+path = "src/main.rs"
+
+[dependencies]
+ksni = "0.3"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+serde_json = "1"
+libc = "0.2"
