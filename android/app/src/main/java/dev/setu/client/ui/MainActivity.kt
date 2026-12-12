@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
@@ -45,6 +46,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -53,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -71,6 +74,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.setu.client.audio.MediaVolume
 import dev.setu.client.input.TouchMapper
 import dev.setu.client.session.ClientSession
 import dev.setu.client.session.DiscoveredHost
@@ -80,13 +84,17 @@ import dev.setu.client.session.SetuController
 import dev.setu.client.video.DecoderStats
 import dev.setu.client.video.MediaCodecDecoder
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: SetuController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        controller = SetuController(ClientSession(displayInfo()))
+        val media = MediaVolume(getSystemService(AudioManager::class.java))
+        controller = SetuController(ClientSession(displayInfo(), media))
+        // The volume buttons set the sound level, also before any plays.
+        volumeControlStream = AudioManager.STREAM_MUSIC
         val prefs = getSharedPreferences("setu", Context.MODE_PRIVATE)
         setContent {
             MaterialTheme(colorScheme = setuColors) {
@@ -455,9 +463,11 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
     val touchOn = touchOffered && touchWanted
     val snap by session.snapshot.collectAsState()
     val firstFrame by session.hasPicture.collectAsState()
+    val hasSound by session.hasSound.collectAsState()
+    val volume = rememberMediaVolume(watch = controls)
 
-    // Controls fade away by themselves.
-    LaunchedEffect(controls) {
+    // Controls fade away by themselves, later if the volume is being set.
+    LaunchedEffect(controls, volume.level) {
         if (controls) {
             kotlinx.coroutines.delay(4000)
             controls = false
@@ -532,28 +542,81 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
         }
 
         AnimatedVisibility(controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter)) {
-            Row(
-                Modifier.padding(16.dp).clip(RoundedCornerShape(28.dp)).background(Color(0xE0151A1A))
-                    .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                StatusDot(Accent)
-                Text(host?.name ?: state.target, color = Color.White)
-                state.config?.let {
-                    Text("${it.width}×${it.height} · ${it.fps} fps", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
-                }
-                if (touchOffered) {
-                    TextButton(onClick = { touchWanted = !touchWanted }) {
-                        Text(if (touchWanted) "Touch: on" else "Touch: off")
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(
+                    Modifier.padding(16.dp).clip(RoundedCornerShape(28.dp)).background(Color(0xE0151A1A))
+                        .padding(start = 20.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StatusDot(Accent)
+                    Text(host?.name ?: state.target, color = Color.White)
+                    state.config?.let {
+                        Text("${it.width}×${it.height} · ${it.fps} fps", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
                     }
+                    if (touchOffered) {
+                        TextButton(onClick = { touchWanted = !touchWanted }) {
+                            Text(if (touchWanted) "Touch: on" else "Touch: off")
+                        }
+                    }
+                    TextButton(onClick = { showStats = !showStats }) { Text(if (showStats) "Hide stats" else "Stats") }
+                    Button(onClick = controller::userDisconnect) { Text("Disconnect") }
                 }
-                TextButton(onClick = { showStats = !showStats }) { Text(if (showStats) "Hide stats" else "Stats") }
-                Button(onClick = controller::userDisconnect) { Text("Disconnect") }
+                if (hasSound) VolumeSlider(volume)
             }
         }
 
         if (showStats) StatsOverlay(state, snap, Modifier.align(Alignment.BottomStart))
+    }
+}
+
+/** The media volume as the controls show it. */
+private class VolumeState(private val media: MediaVolume) {
+    val max = media.max
+    private var current by mutableIntStateOf(media.index)
+    val level: Int get() = current
+
+    fun set(level: Int) {
+        media.index = level
+        read()
+    }
+
+    fun read() {
+        current = media.index
+    }
+}
+
+/** While [watch] is true, also follows changes made elsewhere. */
+@Composable
+private fun rememberMediaVolume(watch: Boolean): VolumeState {
+    val ctx = LocalContext.current
+    val volume = remember { VolumeState(MediaVolume(ctx.getSystemService(AudioManager::class.java))) }
+    LaunchedEffect(watch) {
+        while (watch) {
+            volume.read()
+            kotlinx.coroutines.delay(300)
+        }
+    }
+    return volume
+}
+
+@Composable
+private fun VolumeSlider(volume: VolumeState) {
+    Row(
+        Modifier.width(420.dp).clip(RoundedCornerShape(28.dp)).background(Color(0xE0151A1A))
+            .padding(horizontal = 20.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text("Volume", color = Color.White)
+        Slider(
+            value = volume.level.toFloat(),
+            onValueChange = { volume.set(it.roundToInt()) },
+            valueRange = 0f..volume.max.toFloat(),
+            steps = (volume.max - 1).coerceAtLeast(0),
+            modifier = Modifier.weight(1f),
+        )
+        Text("${volume.level * 100 / volume.max}%", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
     }
 }
 

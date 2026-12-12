@@ -9,7 +9,7 @@ use anyhow::{Result, bail, ensure};
 use bridge_encoder::{annexb, monotonic_us};
 use bridge_protocol::control::control_message::Msg;
 use bridge_protocol::control::{
-    ClientCapabilities, Codec, DecoderInfo, Hello, KeyframeRequest, Ping, Role,
+    AudioVolume, ClientCapabilities, Codec, DecoderInfo, Hello, KeyframeRequest, Ping, Role,
 };
 use bridge_protocol::{Channel, Frame};
 use std::net::SocketAddr;
@@ -44,6 +44,7 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
         display_height: 1080,
         display_refresh_millihz: 60_000,
         density_dpi: 160,
+        audio: true,
     })))
     .await?;
 
@@ -54,6 +55,7 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
     let (mut frames, mut keyframes, mut bytes) = (0u64, 0u64, 0u64);
     let mut last_seq: Option<u32> = None;
     let mut gaps = 0u64;
+    let (mut sound_bytes, mut peak) = (0u64, 0u16);
     let mut best_rtt = u64::MAX;
     let mut offset: i64 = 0; // host - client
     let mut lat_ms: Vec<f64> = vec![];
@@ -76,7 +78,13 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
                 Msg::VideoConfig(c) => {
                     info!(?c, "video config");
                     got_config = true;
+                    // Stand in for a tablet whose volume is at 40%.
+                    if c.audio_volume {
+                        w.write_frame(&ctrl(Msg::AudioVolume(AudioVolume { percent: 40 })))
+                            .await?;
+                    }
                 }
+                Msg::AudioVolume(v) => println!("told to set volume {}", v.percent),
                 Msg::Hello(h) => info!(software = %h.software, "host hello"),
                 Msg::Pong(p) => {
                     let t2 = monotonic_us();
@@ -122,6 +130,12 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
                     sent_key_req = true;
                 }
             }
+            Channel::Audio => {
+                sound_bytes += f.payload.len() as u64;
+                for s in f.payload.as_chunks::<2>().0 {
+                    peak = peak.max(i16::from_le_bytes(*s).unsigned_abs());
+                }
+            }
             other => bail!("unexpected channel {other:?}"),
         }
     }
@@ -142,6 +156,12 @@ pub async fn run(addr: SocketAddr, seconds: u64) -> Result<()> {
         p(0.95),
         p(1.0),
     );
+    if sound_bytes > 0 {
+        println!(
+            "sound {:.2} s, peak {peak}",
+            sound_bytes as f64 / (f64::from(crate::audio::RATE) * 4.0)
+        );
+    }
     ensure!(frames > 0, "no video received");
     Ok(())
 }

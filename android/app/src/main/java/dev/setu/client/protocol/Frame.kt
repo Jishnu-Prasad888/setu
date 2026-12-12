@@ -29,7 +29,7 @@ object Wire {
 }
 
 enum class Channel(val id: Int) {
-    CONTROL(0), VIDEO(1), TELEMETRY(2), INPUT(3);
+    CONTROL(0), VIDEO(1), TELEMETRY(2), INPUT(3), AUDIO(4);
 
     companion object {
         fun of(id: Int): Channel = entries.firstOrNull { it.id == id }

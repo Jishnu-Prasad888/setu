@@ -1,5 +1,6 @@
 //! `setu` — Milestone 1 host CLI.
 
+mod audio;
 mod cosmic;
 mod dev_client;
 mod doctor;
@@ -40,6 +41,19 @@ enum Cmd {
     Start(start::StartArgs),
     /// Stop `setu start` and remove the tablet screen; the laptop screen goes back to 0,0.
     Stop,
+    /// Line up the two sets of speakers when using `--audio`, also while
+    /// running: above 0 delays the computer's, below 0 the tablet's.
+    AudioSync {
+        /// Milliseconds, -500 to 500.
+        #[arg(allow_negative_numbers = true, value_parser = clap::value_parser!(i32).range(-500..=500))]
+        ms: i32,
+    },
+    /// Set the tablet's media volume while it is connected with `--audio`.
+    AudioVolume {
+        /// Percent, 0 to 100.
+        #[arg(value_parser = clap::value_parser!(u8).range(..=100))]
+        percent: u8,
+    },
     /// Report detected session, compositor, encoders, network and virtual-output state.
     Doctor,
     /// Share the screen with the tablet (the default when no command is given).
@@ -109,6 +123,9 @@ pub struct StreamArgs {
     /// anyone who can reach that address could then control this computer.
     #[arg(long, conflicts_with = "no_touch")]
     allow_remote_touch: bool,
+    /// Play this computer's sound on the tablet too.
+    #[arg(long)]
+    audio: bool,
 }
 
 impl StreamArgs {
@@ -162,6 +179,8 @@ async fn main() -> Result<()> {
         #[cfg(feature = "gstreamer")]
         Cmd::Start(a) => start::run(a).await,
         Cmd::Stop => start_stop(),
+        Cmd::AudioSync { ms } => audio::write_offset(ms),
+        Cmd::AudioVolume { percent } => audio::write_volume(percent),
         Cmd::DevClient { connect, seconds } => dev_client::run(connect, seconds).await,
         Cmd::Stream(mut args) => {
             args.source.get_or_insert(if cfg!(feature = "gstreamer") {

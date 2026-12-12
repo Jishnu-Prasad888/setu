@@ -13,6 +13,9 @@ Touch lets the connected client act on the desktop, and there is no authenticati
 - The compositor grants it: the RemoteDesktop portal asks the user, and only for a touchscreen (no keyboard or pointer). The choice is remembered in `$XDG_STATE_HOME/setu/remotedesktop-token`; deleting that file makes it ask again.
 - Over that link the tablet can do anything a finger on that screen could, including dragging windows onto it from elsewhere.
 
+## Sound
+`--audio` (off by default) sends everything the computer plays to the connected client, unencrypted like the video. Over `--listen` that means anyone who can reach the address can hear it, as they can already see the screen.
+
 ## Rules that already apply
 
 - Every length and dimension is validated. The payload cap is 8 MiB and the header parser rejects malformed frames.

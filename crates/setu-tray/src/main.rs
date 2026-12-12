@@ -7,7 +7,7 @@
 //! --show`, which says in a notification where Setu went. Only one tray runs
 //! at a time.
 
-use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Status, Tray, TrayMethods};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,12 +15,29 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Pid of the `setu start` this tray launched most recently; while it is
 /// alive and has no status file yet, the tray shows "starting".
 static START_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Pid of the latest `setu stop`; while it is alive the tray shows "stopping".
+static STOP_PID: AtomicU32 = AtomicU32::new(0);
+
+/// A click the refresh loop hasn't seen yet. The menu shows its result at
+/// once, so the loop has to know what is on screen.
+static CLICKED: AtomicU8 = AtomicU8::new(0);
+const CLICKED_START: u8 = 1;
+const CLICKED_STOP: u8 = 2;
+
+/// Pid of the volume window, so that only one is opened.
+static VOLUME_PID: AtomicU32 = AtomicU32::new(0);
+const VOLUME_WINDOW: &str = include_str!("volume.py");
+
+/// Sound sync choices in ms: above 0 delays the computer's speakers, below 0
+/// the tablet (see `setu audio-sync`).
+const OFFSETS: [i32; 11] = [-250, -200, -150, -100, -50, 0, 50, 100, 150, 200, 250];
 
 /// A streaming status older than this means setu stopped updating it.
 const STALE_MS: u64 = 4_000;
@@ -36,6 +53,8 @@ enum State {
     Streaming(Box<Live>),
     /// Streaming, but setu hasn't reported for a few seconds.
     Stalled,
+    /// Shutting down and removing the tablet screen.
+    Stopping,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,6 +81,12 @@ struct SetuTray {
     autostart: bool,
     /// Start setu with the tablet working as a touchscreen.
     touch: bool,
+    /// Start setu with the computer's sound playing on the tablet too.
+    audio: bool,
+    /// The sound sync setting; setu follows it while running.
+    offset: i32,
+    /// How loud the tablet plays, 0 to 100.
+    volume: u8,
     /// Set when the last Start/Stop could not be launched.
     notice: Option<String>,
 }
@@ -117,9 +142,10 @@ impl Tray for SetuTray {
                 label: "Start".into(),
                 icon_name: "media-playback-start-symbolic".into(),
                 enabled: !self.running(),
-                activate: Box::new(|t: &mut Self| match launch(start_args(t.touch)) {
+                activate: Box::new(|t: &mut Self| match launch(&start_args(t.touch, t.audio)) {
                     Ok(pid) => {
                         START_PID.store(pid, Ordering::SeqCst);
+                        CLICKED.store(CLICKED_START, Ordering::SeqCst);
                         t.notice = None;
                         t.state = State::Starting;
                     }
@@ -134,8 +160,14 @@ impl Tray for SetuTray {
                 label: "Stop".into(),
                 icon_name: "media-playback-stop-symbolic".into(),
                 enabled: self.running(),
-                activate: Box::new(|t: &mut Self| {
-                    t.notice = launch(&["stop"]).err();
+                activate: Box::new(|t: &mut Self| match launch(&["stop"]) {
+                    Ok(pid) => {
+                        STOP_PID.store(pid, Ordering::SeqCst);
+                        CLICKED.store(CLICKED_STOP, Ordering::SeqCst);
+                        t.notice = None;
+                        t.state = State::Stopping;
+                    }
+                    Err(e) => t.notice = Some(e),
                 }),
                 ..Default::default()
             }
@@ -167,6 +199,63 @@ impl Tray for SetuTray {
                     }
                     t.touch = touch_enabled();
                 }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            CheckmarkItem {
+                label: if self.running() {
+                    "Play sound on the tablet too (from next Start)".into()
+                } else {
+                    "Play sound on the tablet too".into()
+                },
+                checked: self.audio,
+                activate: Box::new(|t: &mut Self| {
+                    match set_audio(!t.audio) {
+                        Ok(()) => t.notice = None,
+                        Err(e) => t.notice = Some(format!("sound setting: {e}")),
+                    }
+                    t.audio = audio_enabled();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            StandardItem {
+                label: volume_label(self.volume),
+                icon_name: "audio-volume-high-symbolic".into(),
+                enabled: self.audio,
+                activate: Box::new(|t: &mut Self| t.notice = open_volume_window().err()),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            SubMenu {
+                label: "Sound sync".into(),
+                enabled: self.audio,
+                submenu: vec![
+                    RadioGroup {
+                        selected: nearest_offset(self.offset),
+                        select: Box::new(|t: &mut Self, i| {
+                            match write_offset(OFFSETS[i]) {
+                                Ok(()) => t.notice = None,
+                                Err(e) => t.notice = Some(format!("sound sync: {e}")),
+                            }
+                            t.offset = read_offset();
+                        }),
+                        options: OFFSETS
+                            .iter()
+                            .map(|&ms| RadioItem {
+                                label: offset_label(ms),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             }
             .into(),
@@ -216,6 +305,7 @@ fn headline(s: &State) -> String {
         State::Streaming(l) if l.device.is_empty() => format!("streaming, {:.0} fps", l.sent_fps),
         State::Streaming(l) => format!("streaming to {}, {:.0} fps", l.device, l.sent_fps),
         State::Stalled => "no updates from setu".into(),
+        State::Stopping => "stopping…".into(),
     }
 }
 
@@ -270,6 +360,32 @@ fn setu_binary() -> PathBuf {
 /// stdin is not a terminal, so setu asks for the admin password with a
 /// graphical prompt (pkexec).
 fn launch(args: &[&str]) -> Result<u32, String> {
+    spawn(Command::new(setu_binary()).args(args))
+        .map_err(|e| format!("could not run setu {}: {e}", args.join(" ")))
+}
+
+/// The slider window; setu follows what it writes while playing.
+fn open_volume_window() -> Result<(), String> {
+    if pid_alive(u64::from(VOLUME_PID.load(Ordering::SeqCst))) {
+        return Ok(());
+    }
+    let file = config_dir()
+        .ok_or("no config directory")?
+        .join("setu")
+        .join("audio-volume");
+    // -I: nothing in the current folder or environment is imported.
+    let pid = spawn(
+        Command::new("python3")
+            .args(["-I", "-c", VOLUME_WINDOW])
+            .arg(file),
+    )
+    .map_err(|e| format!("volume window needs python3: {e}"))?;
+    VOLUME_PID.store(pid, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Start a program detached, with its output in the tray's log.
+fn spawn(cmd: &mut Command) -> std::io::Result<u32> {
     let log = log_path()
         .and_then(|p| {
             std::fs::create_dir_all(p.parent()?).ok()?;
@@ -282,8 +398,7 @@ fn launch(args: &[&str]) -> Result<u32, String> {
         .map(Stdio::from)
         .unwrap_or_else(Stdio::null);
     let log2 = log_clone(&log);
-    let mut cmd = Command::new(setu_binary());
-    cmd.args(args).stdin(Stdio::null()).stdout(log).stderr(log2);
+    cmd.stdin(Stdio::null()).stdout(log).stderr(log2);
     // SAFETY: setsid is async-signal-safe and only detaches the child.
     unsafe {
         cmd.pre_exec(|| {
@@ -291,16 +406,14 @@ fn launch(args: &[&str]) -> Result<u32, String> {
             Ok(())
         });
     }
-    cmd.spawn()
-        .map(|mut child| {
-            let pid = child.id();
-            // Reap it in the background so it never lingers as a zombie.
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            pid
-        })
-        .map_err(|e| format!("could not run setu {}: {e}", args.join(" ")))
+    cmd.spawn().map(|mut child| {
+        let pid = child.id();
+        // Reap it in the background so it never lingers as a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        pid
+    })
 }
 
 fn log_path() -> Option<PathBuf> {
@@ -420,12 +533,88 @@ fn set_touch(on: bool) -> Result<(), String> {
     write_touch(&config, on).map_err(|e| e.to_string())
 }
 
-fn start_args(touch: bool) -> &'static [&'static str] {
-    if touch {
-        &["start"]
+/// Exists while sound on the tablet is switched on; it is off by default.
+fn audio_on_file(config: &std::path::Path) -> PathBuf {
+    config.join("setu").join("tray-audio-on")
+}
+
+fn audio_on(config: &std::path::Path) -> bool {
+    audio_on_file(config).exists()
+}
+
+fn write_audio(config: &std::path::Path, on: bool) -> std::io::Result<()> {
+    let file = audio_on_file(config);
+    if on {
+        std::fs::create_dir_all(file.parent().expect("file has a parent"))?;
+        std::fs::write(&file, b"")
     } else {
-        &["start", "--no-touch"]
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
+}
+
+fn audio_enabled() -> bool {
+    config_dir().is_some_and(|c| audio_on(&c))
+}
+
+fn set_audio(on: bool) -> Result<(), String> {
+    let config = config_dir().ok_or("no config directory")?;
+    write_audio(&config, on).map_err(|e| e.to_string())
+}
+
+/// Written by the volume window (and `setu audio-volume`).
+fn read_volume() -> u8 {
+    config_dir()
+        .and_then(|c| std::fs::read_to_string(c.join("setu").join("audio-volume")).ok())
+        .and_then(|t| t.trim().parse::<u8>().ok())
+        .map_or(100, |v| v.min(100))
+}
+
+fn volume_label(percent: u8) -> String {
+    format!("Tablet volume: {percent}%…")
+}
+
+/// Shared with setu, which reads it every second while playing sound.
+fn read_offset() -> i32 {
+    config_dir()
+        .and_then(|c| std::fs::read_to_string(c.join("setu").join("audio-offset-ms")).ok())
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn write_offset(ms: i32) -> Result<(), String> {
+    let dir = config_dir().ok_or("no config directory")?.join("setu");
+    std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join("audio-offset-ms"), format!("{ms}\n")))
+        .map_err(|e| e.to_string())
+}
+
+/// The menu entry to mark for a value that may have been typed by hand.
+fn nearest_offset(ms: i32) -> usize {
+    (0..OFFSETS.len())
+        .min_by_key(|&i| OFFSETS[i].abs_diff(ms))
+        .unwrap_or(0)
+}
+
+fn offset_label(ms: i32) -> String {
+    match ms {
+        0 => "No adjustment".into(),
+        1.. => format!("Computer speakers {ms} ms later"),
+        _ => format!("Tablet {} ms later", -ms),
+    }
+}
+
+fn start_args(touch: bool, audio: bool) -> Vec<&'static str> {
+    let mut args = vec!["start"];
+    if !touch {
+        args.push("--no-touch");
+    }
+    if audio {
+        args.push("--audio");
+    }
+    args
 }
 
 /// The first run turns login autostart on once. Switching it off in the
@@ -585,6 +774,20 @@ async fn notify(body: &str) {
     }
 }
 
+/// What to show, given what the status file says.
+///
+/// `launched`: the `setu start` this tray ran is still alive. `ran`: it has
+/// been up, so no status now means it is on its way out, not on its way in.
+/// `stop_running`: a Stop click is still being carried out.
+fn resolve(file: State, launched: bool, ran: bool, stop_running: bool) -> State {
+    match file {
+        _ if stop_running => State::Stopping,
+        State::Stopped if launched && ran => State::Stopping,
+        State::Stopped if launched => State::Starting,
+        other => other,
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -622,6 +825,9 @@ async fn main() {
             state: read_state(),
             autostart: autostart_enabled(),
             touch: touch_enabled(),
+            audio: audio_enabled(),
+            offset: read_offset(),
+            volume: read_volume(),
             notice: None,
         };
         match tray.spawn().await {
@@ -644,23 +850,53 @@ async fn main() {
     // What the tray currently shows; D-Bus is only touched when it changes.
     let mut shown = State::Stopped;
     let mut shown_autostart = autostart_enabled();
+    let mut shown_offset = read_offset();
+    let mut shown_volume = read_volume();
+    // The launched `setu start` that has been seen up and running.
+    let mut ran_pid = 0;
     loop {
         tick.tick().await;
-        let mut new = read_state();
-        // After a Start click there is no status file until setu gets going
-        // (password prompt, screen picker). Show "starting" while the
-        // process we launched is still alive.
-        let launching =
-            new == State::Stopped && pid_alive(u64::from(START_PID.load(Ordering::SeqCst)));
-        if launching {
-            new = State::Starting;
+        match CLICKED.swap(0, Ordering::SeqCst) {
+            CLICKED_START => shown = State::Starting,
+            CLICKED_STOP => shown = State::Stopping,
+            _ => {}
         }
+        // After a Start click there is no status file until setu gets going
+        // (password prompt, screen picker), and none either while it removes
+        // the tablet screen on the way out.
+        let file = read_state();
+        let start_pid = START_PID.load(Ordering::SeqCst);
+        if matches!(file, State::Waiting | State::Streaming(_) | State::Stalled) {
+            ran_pid = start_pid;
+        }
+        let new = resolve(
+            file,
+            pid_alive(u64::from(start_pid)),
+            ran_pid == start_pid,
+            pid_alive(u64::from(STOP_PID.load(Ordering::SeqCst))),
+        );
         let failed_start = shown == State::Starting && new == State::Stopped;
         let autostart = autostart_enabled();
         if autostart != shown_autostart {
             shown_autostart = autostart;
             let _ = handle
                 .update(move |t: &mut SetuTray| t.autostart = autostart)
+                .await;
+        }
+        // `setu audio-sync` can change it from a terminal.
+        let offset = read_offset();
+        if offset != shown_offset {
+            shown_offset = offset;
+            let _ = handle
+                .update(move |t: &mut SetuTray| t.offset = offset)
+                .await;
+        }
+        // Changed by the slider window.
+        let volume = read_volume();
+        if volume != shown_volume {
+            shown_volume = volume;
+            let _ = handle
+                .update(move |t: &mut SetuTray| t.volume = volume)
                 .await;
         }
         if new == shown && !failed_start {
@@ -755,8 +991,8 @@ mod tests {
         assert!(!touch_on(&c));
         write_touch(&c, true).unwrap();
         assert!(touch_on(&c));
-        assert_eq!(start_args(true), ["start"]);
-        assert_eq!(start_args(false), ["start", "--no-touch"]);
+        assert_eq!(start_args(true, false), ["start"]);
+        assert_eq!(start_args(false, true), ["start", "--no-touch", "--audio"]);
         let _ = std::fs::remove_dir_all(&c);
     }
 
@@ -791,11 +1027,43 @@ mod tests {
     }
 
     #[test]
+    fn sound_is_off_until_switched_on() {
+        let c = temp_config("audio");
+        assert!(!audio_on(&c));
+        write_audio(&c, true).unwrap();
+        assert!(audio_on(&c));
+        write_audio(&c, false).unwrap();
+        assert!(!audio_on(&c));
+        assert_eq!(OFFSETS[nearest_offset(0)], 0);
+        assert_eq!(OFFSETS[nearest_offset(-130)], -150);
+        assert_eq!(OFFSETS[nearest_offset(999)], 250);
+        assert_eq!(offset_label(-50), "Tablet 50 ms later");
+        assert_eq!(volume_label(60), "Tablet volume: 60%…");
+        let _ = std::fs::remove_dir_all(&c);
+    }
+
+    #[test]
+    fn stopping_is_not_shown_as_starting() {
+        use State::*;
+        assert_eq!(resolve(Stopped, true, false, false), Starting);
+        // It was up and its status is gone, but the process is still cleaning up.
+        assert_eq!(resolve(Stopped, true, true, false), Stopping);
+        // Stop clicked: whatever the file still says.
+        assert_eq!(resolve(Waiting, true, true, true), Stopping);
+        assert_eq!(resolve(Stopped, true, false, true), Stopping);
+        assert_eq!(resolve(Stopped, false, true, false), Stopped);
+        assert_eq!(resolve(Waiting, false, false, false), Waiting);
+    }
+
+    #[test]
     fn menu_enables_start_or_stop() {
         let mut t = SetuTray {
             state: State::Stopped,
             autostart: false,
             touch: true,
+            audio: false,
+            offset: 0,
+            volume: 100,
             notice: None,
         };
         assert!(!t.running());
