@@ -145,7 +145,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "bridge-capture"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "bridge-capture",
@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-encoder"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "gstreamer",
  "gstreamer-app",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "prost",
  "prost-build",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-transport"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bridge-protocol",
  "thiserror",
@@ -280,7 +280,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "compositor-api"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "crossbeam-queue"
@@ -1309,7 +1309,7 @@ dependencies = [
 
 [[package]]
 name = "setu-tray"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ksni",
  "libc",
