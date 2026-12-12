@@ -15,8 +15,7 @@ use std::process::{Command, Stdio};
 
 const ENC: &str = "vah264lpenc b-frames=0 key-int-max=60 rate-control=vbr bitrate=20000 target-usage=7 \
                    ! h264parse ! video/x-h264,stream-format=byte-stream,alignment=au";
-const SINK: &str =
-    "fpsdisplaysink video-sink=fakesink text-overlay=false sync=false signal-fps-measurements=false";
+const SINK: &str = "fpsdisplaysink video-sink=fakesink text-overlay=false sync=false signal-fps-measurements=false";
 
 fn variants() -> Vec<(&'static str, String)> {
     let src = "pipewiresrc fd=3 path={node} always-copy=false keepalive-time=100 do-timestamp=true";
@@ -63,7 +62,8 @@ fn run(fd: RawFd, node: u32, pipeline: &str, secs: u64) -> (Option<f64>, String)
         });
     }
     let out = cmd.output().expect("gst-launch-1.0");
-    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     let avg = text
         .lines()
         .filter_map(|l| l.split("average: ").nth(1))
@@ -85,7 +85,10 @@ fn run(fd: RawFd, node: u32, pipeline: &str, secs: u64) -> (Option<f64>, String)
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(10);
+    let secs: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10);
     // BENCH_VARIANTS=0,1 runs only those variants.
     let only: Option<Vec<usize>> = std::env::var("BENCH_VARIANTS")
         .ok()
@@ -95,14 +98,15 @@ async fn main() -> anyhow::Result<()> {
             continue;
         }
         // The saved choice if there is one, else the picker.
-        let cap = bridge_capture::portal::open_monitor(true).await?;
+        let cap = bridge_capture::portal::open_monitor(true, false).await?;
         if i == 0 {
             println!("captured screen: {:?} at {:?}", cap.size, cap.position);
         }
         let (fd, node) = (cap.fd(), cap.node_id);
         // The stream's node can take a moment to appear ("target not found").
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let (avg, caps) = tokio::task::spawn_blocking(move || run(fd, node, &pipeline, secs)).await?;
+        let (avg, caps) =
+            tokio::task::spawn_blocking(move || run(fd, node, &pipeline, secs)).await?;
         match avg {
             Some(f) => println!("{f:6.1} fps  {name}\n           {caps}"),
             None => println!("  failed    {name}\n           {caps}"),

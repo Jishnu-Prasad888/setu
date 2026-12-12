@@ -20,6 +20,7 @@ import dev.setu.protocol.v1.KeyframeRequest
 import dev.setu.protocol.v1.Ping
 import dev.setu.protocol.v1.Role
 import dev.setu.protocol.v1.SessionStop
+import dev.setu.protocol.v1.TouchEvent
 import dev.setu.protocol.v1.VideoConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +37,7 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface SessionState {
@@ -83,6 +85,8 @@ class ClientSession(private val display: DisplayInfo) {
 
     private class Preroll(val data: ByteArray, val ptsUs: Long, val key: Boolean)
     private val seq = AtomicLong(0)
+    /** Touches are written off the UI thread, in order. */
+    private val inputThread = Executors.newSingleThreadExecutor()
     private val clock = ClockSync()
     private var job: Job? = null
 
@@ -143,8 +147,22 @@ class ClientSession(private val display: DisplayInfo) {
         _state.value = SessionState.Idle
     }
 
+    /** Send finger events to the host (only if its video config allows touch). */
+    fun sendTouch(events: List<TouchEvent>) {
+        val w = writer ?: return
+        if (events.isEmpty() || config?.touch != true || inputThread.isShutdown) return
+        inputThread.execute {
+            runCatching {
+                for (e in events) {
+                    w.write(Frame.of(Channel.INPUT, 0, seq.getAndIncrement(), nowUs(), e.toByteArray()))
+                }
+            }
+        }
+    }
+
     fun close() {
         disconnect("app closed")
+        inputThread.shutdown()
         scope.cancel()
     }
 

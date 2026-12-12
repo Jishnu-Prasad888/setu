@@ -51,6 +51,9 @@ message VideoConfig {
   uint32 fps = 4;
   uint32 bitrate_kbps = 5;
   string encoder = 6;
+  // The host accepts TouchEvent frames on the Input channel. Hosts before
+  // touch support leave it false, so clients keep taps to themselves.
+  bool touch = 7;
 }
 
 message KeyframeRequest {}
@@ -82,6 +85,22 @@ message ClientStats {
 
 message SessionStop {
   string reason = 1;
+}
+
+// One finger on the tablet, client → host, sent on the Input channel (3), not
+// inside ControlMessage.
+message TouchEvent {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    DOWN = 1;
+    MOVE = 2;
+    UP = 3;
+    CANCEL = 4;
+  }
+  Phase phase = 1;
+  uint32 slot = 2;  // finger number, 0..9
+  float x = 3;      // 0..1 across the video, left to right
+  float y = 4;      // 0..1 down the video
 }
 
 message ControlMessage {

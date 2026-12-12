@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use bridge_encoder::{AuSink, EncodedAu, VideoSource, monotonic_us};
 use bridge_protocol::control::control_message::Msg;
 use bridge_protocol::control::{
-    ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop, VideoConfig,
+    ClientCapabilities, ClientStats, Codec, Hello, Pong, Role, SessionStop, TouchEvent, VideoConfig,
 };
 use bridge_protocol::{Channel, Frame, flags};
 use bridge_transport::tcp::{Listener, TcpReader, TcpWriter};
@@ -45,6 +45,9 @@ impl std::fmt::Display for CaptureLost {
 
 impl std::error::Error for CaptureLost {}
 
+/// Where the tablet's touches go. `None` lifts every finger still down.
+pub type TouchSink = Arc<dyn Fn(Option<TouchEvent>) + Send + Sync>;
+
 /// Chooses the stream size for a client's screen (width, height), e.g. by
 /// switching the virtual display to its best matching mode. `None` keeps
 /// the current size.
@@ -54,6 +57,7 @@ pub async fn serve(
     args: StreamArgs,
     mut source: Box<dyn VideoSource>,
     fit: Option<&Fit>,
+    touch: Option<TouchSink>,
 ) -> Result<()> {
     let deadline = args
         .duration_secs
@@ -147,7 +151,21 @@ pub async fn serve(
             };
             let (reader, writer, tinfo) = accepted;
             tracing::debug!(peer = %tinfo.peer, "connection");
-            match run_session(&args, source.as_mut(), fit, reader, writer, deadline).await {
+            let session = run_session(
+                &args,
+                source.as_mut(),
+                fit,
+                touch.clone(),
+                reader,
+                writer,
+                deadline,
+            )
+            .await;
+            // However it ended, no finger may stay down.
+            if let Some(t) = &touch {
+                t(None);
+            }
+            match session {
                 Ok(End::Interrupted) => return Ok(()),
                 Ok(End::Deadline) => {
                     info!("duration reached");
@@ -214,6 +232,7 @@ async fn run_session(
     args: &StreamArgs,
     source: &mut dyn VideoSource,
     fit: Option<&Fit>,
+    touch: Option<TouchSink>,
     mut reader: TcpReader,
     mut writer: TcpWriter,
     deadline: Option<Instant>,
@@ -262,6 +281,7 @@ async fn run_session(
             fps: si.fps,
             bitrate_kbps: si.bitrate_kbps,
             encoder: si.encoder.clone(),
+            touch: touch.is_some(),
         })))
         .await?;
     tracing::debug!(?si, "video config sent");
@@ -351,8 +371,17 @@ async fn run_session(
                 let f = tokio::time::timeout(CLIENT_SILENCE, reader.read_frame())
                     .await
                     .map_err(|_| anyhow!("the tablet stopped responding"))??;
+                if f.header.channel == Channel::Input {
+                    if let Some(t) = &touch {
+                        match f.decode_touch() {
+                            Ok(ev) => t(Some(ev)),
+                            Err(e) => tracing::debug!("bad touch event: {e}"),
+                        }
+                    }
+                    continue;
+                }
                 if f.header.channel != Channel::Control {
-                    continue; // input/telemetry from the client are not used in M1
+                    continue; // telemetry from the client is not used
                 }
                 match f.decode_control()? {
                     Msg::Ping(p) => {

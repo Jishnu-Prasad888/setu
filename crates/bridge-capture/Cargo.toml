@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-# ScreenCast portal session (xdg-desktop-portal over D-Bus).
-portal = ["dep:ashpd", "dep:tracing"]
+# ScreenCast (and RemoteDesktop, for touch) portal session (xdg-desktop-portal over D-Bus).
+portal = ["dep:ashpd", "dep:futures-util", "dep:libc", "dep:reis", "dep:tokio", "dep:tracing"]
 
 [dependencies]
 thiserror.workspace = true
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"], optional = true }
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "remote_desktop"], optional = true }
+tokio = { version = "1", features = ["macros", "rt", "sync"], optional = true }
+reis = { version = "0.7.1", features = ["tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+libc = { version = "0.2", optional = true }
 tracing = { version = "0.1", optional = true }

@@ -8,6 +8,8 @@
 
 #[cfg(feature = "portal")]
 pub mod portal;
+#[cfg(feature = "portal")]
+pub mod touch;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {

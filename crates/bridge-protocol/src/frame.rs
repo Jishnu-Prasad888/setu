@@ -1,6 +1,6 @@
 //! Whole frames (header + payload) and an incremental stream decoder.
 
-use crate::control::{ControlMessage, control_message::Msg};
+use crate::control::{ControlMessage, TouchEvent, control_message::Msg};
 use crate::{Channel, FrameError, FrameHeader, HEADER_LEN};
 use prost::Message;
 
@@ -34,6 +34,18 @@ impl Frame {
     pub fn control(seq: u32, ts_us: u64, msg: Msg) -> Self {
         let payload = ControlMessage { msg: Some(msg) }.encode_to_vec();
         Frame::new(Channel::Control, 0, seq, ts_us, payload)
+    }
+
+    /// A touch event on the Input channel.
+    pub fn touch(seq: u32, ts_us: u64, ev: &TouchEvent) -> Self {
+        Frame::new(Channel::Input, 0, seq, ts_us, ev.encode_to_vec())
+    }
+
+    pub fn decode_touch(&self) -> Result<TouchEvent, FrameError> {
+        if self.header.channel != Channel::Input {
+            return Err(FrameError::WrongChannel(self.header.channel));
+        }
+        TouchEvent::decode(self.payload.as_slice()).map_err(|_| FrameError::BadControlPayload)
     }
 
     /// Decode the payload of a control frame.
@@ -171,6 +183,25 @@ mod tests {
         }
         assert_eq!(got, vec![a, b, c]);
         assert_eq!(d.buffered(), 0);
+    }
+
+    #[test]
+    fn touch_round_trip() {
+        let ev = TouchEvent {
+            phase: crate::control::touch_event::Phase::Down as i32,
+            slot: 2,
+            x: 0.25,
+            y: 0.75,
+        };
+        let f = Frame::touch(1, 2, &ev);
+        assert_eq!(f.header.channel, Channel::Input);
+        assert_eq!(f.decode_touch(), Ok(ev));
+        assert!(f.decode_control().is_err());
+        assert!(
+            Frame::control(0, 0, Msg::Ping(Ping { t0_us: 1 }))
+                .decode_touch()
+                .is_err()
+        );
     }
 
     #[test]

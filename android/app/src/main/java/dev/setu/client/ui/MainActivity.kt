@@ -71,6 +71,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import dev.setu.client.input.TouchMapper
 import dev.setu.client.session.ClientSession
 import dev.setu.client.session.DiscoveredHost
 import dev.setu.client.session.DisplayInfo
@@ -447,6 +448,11 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
     val session = controller.session
     var controls by remember { mutableStateOf(false) }
     var showStats by rememberSaveable { mutableStateOf(false) }
+    var touchWanted by rememberSaveable { mutableStateOf(true) }
+    val touchOffered = state.config?.touch == true
+    // While touch is on, fingers on the picture go to the computer; the
+    // controls open from the handle on the right edge (or Back).
+    val touchOn = touchOffered && touchWanted
     val snap by session.snapshot.collectAsState()
     val firstFrame by session.hasPicture.collectAsState()
 
@@ -458,12 +464,19 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
         }
     }
 
-    Box(
-        Modifier.fillMaxSize().background(Color.Black).clickable(
+    // Takes over from the screen-level Back (disconnect): with touch on, an
+    // edge swipe meant for the computer must not end the session.
+    BackHandler(enabled = touchOn && !controls) { controls = true }
+
+    val tapToggles = if (touchOn) {
+        Modifier
+    } else {
+        Modifier.clickable(
             interactionSource = remember { MutableInteractionSource() },
             indication = null,
-        ) { controls = !controls },
-    ) {
+        ) { controls = !controls }
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black).then(tapToggles)) {
         // Keep the picture's shape: if the stream doesn't match this screen
         // exactly, it is letterboxed in black instead of stretched.
         val aspect = state.config?.takeIf { it.width > 0 && it.height > 0 }
@@ -486,7 +499,29 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
                     })
                 }
             },
+            update = { view ->
+                if (touchOn) {
+                    view.setOnTouchListener { v, e ->
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        session.sendTouch(TouchMapper.map(e, v.width, v.height))
+                        true
+                    }
+                } else {
+                    view.setOnTouchListener(null)
+                    view.isClickable = false
+                }
+            },
         )
+
+        if (touchOn && !controls) {
+            Box(
+                Modifier.align(Alignment.CenterEnd).size(width = 22.dp, height = 72.dp)
+                    .clickable { controls = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(Modifier.size(width = 5.dp, height = 44.dp).clip(CircleShape).background(Color(0x66FFFFFF)))
+            }
+        }
 
         if (!firstFrame) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -507,6 +542,11 @@ private fun StreamScreen(controller: SetuController, state: SessionState.Streami
                 Text(host?.name ?: state.target, color = Color.White)
                 state.config?.let {
                     Text("${it.width}×${it.height} · ${it.fps} fps", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
+                }
+                if (touchOffered) {
+                    TextButton(onClick = { touchWanted = !touchWanted }) {
+                        Text(if (touchWanted) "Touch: on" else "Touch: off")
+                    }
                 }
                 TextButton(onClick = { showStats = !showStats }) { Text(if (showStats) "Hide stats" else "Stats") }
                 Button(onClick = controller::userDisconnect) { Text("Disconnect") }

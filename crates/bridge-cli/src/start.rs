@@ -15,6 +15,8 @@ use crate::{StreamArgs, host};
 use anyhow::{Result, bail};
 use bridge_capture::CaptureError;
 use bridge_capture::portal::{self, PortalCapture};
+use bridge_capture::touch::{Phase, Touch, TouchInjector};
+use bridge_protocol::control::touch_event::Phase as WirePhase;
 use std::time::{Duration, Instant};
 
 /// Reopen the screen share at most this often in a row before giving up.
@@ -70,7 +72,8 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
         );
     }
     println!("  Creating a screen needs admin rights; you may be asked for your password once.");
-    let (hold, virt) = tokio::task::spawn_blocking(move || vout::bring_up(w, h, scale, side)).await??;
+    let (hold, virt) =
+        tokio::task::spawn_blocking(move || vout::bring_up(w, h, scale, side)).await??;
     println!("  ✓ {} is ready.", virt.name);
 
     let mut term = signal(SignalKind::terminate())?;
@@ -92,7 +95,8 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     let side = a.side;
     let scale = a.scale;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut cap = pick_screen(virt, a.stream.choose_again).await?;
+    let want_touch = a.stream.touch();
+    let mut cap = pick_screen(virt, a.stream.choose_again, want_touch).await?;
     println!("  ✓ Sharing {}.", virt.name);
     let make_source = |cap: &PortalCapture| -> Result<Box<bridge_encoder::gst::GstSource>> {
         Ok(Box::new(bridge_encoder::gst::GstSource::new(
@@ -118,19 +122,6 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     println!("Move the mouse off the {side_name} edge of your screens to reach the tablet.");
     println!("Press Ctrl+C here (or run `setu stop`) to finish and remove the tablet screen.\n");
 
-    // Match the virtual display to each device's screen as it connects.
-    let fit_virt = virt.clone();
-    let fit = move |dw: u32, dh: u32| -> Option<(u32, u32)> {
-        let (w, h) = vout::best_mode(&fit_virt.modes, dw, dh, vout::AUTO_MAX_PIXELS)?;
-        match vout::apply(&fit_virt, w, h, scale, side) {
-            Ok(()) => Some((w, h)),
-            Err(e) => {
-                tracing::warn!("could not resize the tablet screen: {e:#}");
-                None
-            }
-        }
-    };
-    let fit_ref: Option<&host::Fit> = if auto_size { Some(&fit) } else { None };
     let (mut reopens, mut last_reopen) = (0u32, Instant::now());
     loop {
         let source = match make_source(&cap) {
@@ -140,7 +131,25 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
                 return Err(e);
             }
         };
-        let r = host::serve(a.stream.clone(), source, fit_ref).await;
+        let injector = cap.touch();
+        if injector.is_some() {
+            println!("  ✓ Touch is on: the tablet's screen works as a touchscreen.");
+        }
+        // Match the virtual display to each device's screen as it connects.
+        let fit_virt = virt.clone();
+        let fit = move |dw: u32, dh: u32| -> Option<(u32, u32)> {
+            let (w, h) = vout::best_mode(&fit_virt.modes, dw, dh, vout::AUTO_MAX_PIXELS)?;
+            match vout::apply(&fit_virt, w, h, scale, side) {
+                Ok(()) => Some((w, h)),
+                Err(e) => {
+                    tracing::warn!("could not resize the tablet screen: {e:#}");
+                    None
+                }
+            }
+        };
+        let fit_ref: Option<&host::Fit> = if auto_size { Some(&fit) } else { None };
+        let touch = injector.map(touch_sink);
+        let r = host::serve(a.stream.clone(), source, fit_ref, touch).await;
         cap.close().await;
         let Err(e) = r else { return Ok(()) };
         if e.downcast_ref::<host::CaptureLost>().is_none() {
@@ -157,14 +166,17 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
             bail!("{e}; gave up after reopening the screen share {MAX_REOPENS} times");
         }
         tracing::warn!("{e}; reopening the screen share ({reopens}/{MAX_REOPENS})");
-        cap = pick_screen(virt, false).await?;
-        println!("  ✓ Sharing {} again; the tablet reconnects by itself.", virt.name);
+        cap = pick_screen(virt, false, want_touch).await?;
+        println!(
+            "  ✓ Sharing {} again; the tablet reconnects by itself.",
+            virt.name
+        );
     }
 }
 
 /// Ask for the tablet screen in the portal dialog; re-ask on cancel or a
 /// different screen. The first try reuses the remembered choice.
-async fn pick_screen(virt: &Output, choose_again: bool) -> Result<PortalCapture> {
+async fn pick_screen(virt: &Output, choose_again: bool, touch: bool) -> Result<PortalCapture> {
     for attempt in 0..4 {
         let reuse = attempt == 0 && !choose_again;
         if reuse {
@@ -178,7 +190,7 @@ async fn pick_screen(virt: &Output, choose_again: bool) -> Result<PortalCapture>
                 virt.name
             );
         }
-        match portal::open_monitor(reuse).await {
+        match portal::open_monitor(reuse, touch).await {
             Ok(cap) if is_screen(&cap, virt) => return Ok(cap),
             Ok(cap) => {
                 println!(
@@ -192,6 +204,29 @@ async fn pick_screen(virt: &Output, choose_again: bool) -> Result<PortalCapture>
         }
     }
     bail!("no screen selected; run `setu start` again when ready")
+}
+
+/// Hand the tablet's touch events to the compositor.
+pub fn touch_sink(injector: TouchInjector) -> host::TouchSink {
+    std::sync::Arc::new(move |ev| {
+        let Some(ev) = ev else {
+            injector.release_all();
+            return;
+        };
+        let phase = match ev.phase() {
+            WirePhase::Down => Phase::Down,
+            WirePhase::Move => Phase::Move,
+            // A cancelled finger is lifted; there is no "cancel" to send.
+            WirePhase::Up | WirePhase::Cancel => Phase::Up,
+            WirePhase::Unspecified => return,
+        };
+        injector.send(Touch {
+            phase,
+            slot: ev.slot,
+            x: f64::from(ev.x),
+            y: f64::from(ev.y),
+        });
+    })
 }
 
 fn is_screen(cap: &PortalCapture, virt: &Output) -> bool {

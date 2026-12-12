@@ -5,6 +5,14 @@
 - No pairing, authentication or encryption on the M1 TCP stream.
 - Mitigation: the listener binds only to an explicit address (the USB-tethering interface). It never binds to `0.0.0.0` by default.
 
+## Touch input
+
+Touch lets the connected client act on the desktop, and there is no authentication yet. So:
+
+- It is on only for the automatically found USB-tethering link. With `--listen`, it stays off unless `--allow-remote-touch` is given. `--no-touch` turns it off everywhere.
+- The compositor grants it: the RemoteDesktop portal asks the user, and only for a touchscreen (no keyboard or pointer). The choice is remembered in `$XDG_STATE_HOME/setu/remotedesktop-token`; deleting that file makes it ask again.
+- Over that link the tablet can do anything a finger on that screen could, including dragging windows onto it from elsewhere.
+
 ## Rules that already apply
 
 - Every length and dimension is validated. The payload cap is 8 MiB and the header parser rejects malformed frames.

@@ -102,11 +102,24 @@ pub struct StreamArgs {
     /// `--source portal`: ignore the remembered monitor and show the picker again.
     #[arg(long)]
     choose_again: bool,
+    /// Don't let the tablet's touchscreen control this computer.
+    #[arg(long)]
+    no_touch: bool,
+    /// Allow touch with `--listen` too. There is no authentication yet, so
+    /// anyone who can reach that address could then control this computer.
+    #[arg(long, conflicts_with = "no_touch")]
+    allow_remote_touch: bool,
 }
 
 impl StreamArgs {
     pub fn size(&self) -> (u32, u32) {
         self.size.unwrap_or((1920, 1080))
+    }
+
+    /// Touch is on over the USB-tethering link unless switched off.
+    #[cfg(feature = "gstreamer")]
+    pub fn touch(&self) -> bool {
+        !self.no_touch && (self.listen.is_none() || self.allow_remote_touch)
     }
 }
 
@@ -159,7 +172,8 @@ async fn main() -> Result<()> {
             #[cfg(feature = "gstreamer")]
             if args.source == Some(SourceKind::Portal) {
                 // The portal session must outlive every pipeline built on it.
-                let cap = bridge_capture::portal::open_monitor(!args.choose_again).await?;
+                let cap =
+                    bridge_capture::portal::open_monitor(!args.choose_again, args.touch()).await?;
                 if let Some((pw, ph)) = cap.size {
                     let (w, h) = args.size();
                     if u64::from(w) * ph as u64 != u64::from(h) * pw as u64 {
@@ -180,12 +194,13 @@ async fn main() -> Result<()> {
                     args.bitrate_kbps,
                     &args.encoder,
                 )?);
-                let r = host::serve(args, source, None).await;
+                let touch = cap.touch().map(start::touch_sink);
+                let r = host::serve(args, source, None, touch).await;
                 cap.close().await;
                 return r;
             }
             let source = make_source(&args)?;
-            host::serve(args, source, None).await
+            host::serve(args, source, None, None).await
         }
     }
 }
