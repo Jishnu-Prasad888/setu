@@ -99,6 +99,16 @@ setu-tray &
 
 The tray reads `$XDG_RUNTIME_DIR/setu/status.json`, which `setu` rewrites every second while it runs. Output of the commands it starts goes to `~/.local/state/setu/tray.log`. The release tarball includes both programs.
 
+## Tethering by itself
+
+With USB debugging on, the tray can switch USB tethering on for you. The first time a tablet with the Setu app is plugged in, a window asks whether to do that for it; **Yes** or **No** is remembered for that tablet. In the menu, **Turn on tethering when a tablet is plugged in** switches the whole thing off, and **Forget tablets** makes it ask again.
+
+To set up: on the tablet, enable **Developer options** (Settings → About tablet → Software information → tap **Build number** seven times), turn on **USB debugging** there, plug it in and allow this computer in the prompt. The computer needs `adb` (package `adb`, or the Android SDK's platform-tools).
+
+USB debugging gives an approved computer wide control over the tablet, not only over tethering. Approve only your own computer.
+
+If you turn tethering off on the tablet, it stays off until you unplug it.
+
 ## Troubleshooting
 
 | Symptom | Fix |

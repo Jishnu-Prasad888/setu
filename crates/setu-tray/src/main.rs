@@ -7,6 +7,8 @@
 //! --show`, which says in a notification where Setu went. Only one tray runs
 //! at a time.
 
+mod tether;
+
 use ksni::menu::{CheckmarkItem, MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
 use ksni::{Category, Status, Tray, TrayMethods};
 use serde_json::Value;
@@ -87,6 +89,8 @@ struct SetuTray {
     offset: i32,
     /// How loud the tablet plays, 0 to 100.
     volume: u8,
+    /// Switch USB tethering on for tablets the user said yes to.
+    tether: bool,
     /// Set when the last Start/Stop could not be launched.
     notice: Option<String>,
 }
@@ -260,6 +264,39 @@ impl Tray for SetuTray {
             }
             .into(),
         );
+        m.push(MenuItem::Separator);
+        m.push(
+            CheckmarkItem {
+                label: "Turn on tethering when a tablet is plugged in".into(),
+                checked: self.tether,
+                activate: Box::new(|t: &mut Self| {
+                    match config_dir().map(|c| tether::set_enabled(&c, !t.tether)) {
+                        Some(Ok(())) => {
+                            t.notice = None;
+                            t.tether = !t.tether;
+                        }
+                        Some(Err(e)) => t.notice = Some(format!("tethering setting: {e}")),
+                        None => t.notice = Some("no config directory".into()),
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            StandardItem {
+                label: "Forget tablets (ask again)".into(),
+                enabled: self.tether,
+                activate: Box::new(|t: &mut Self| {
+                    if let Some(Err(e)) = config_dir().map(|c| tether::forget(&c)) {
+                        t.notice = Some(format!("tethering setting: {e}"));
+                    }
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(MenuItem::Separator);
         m.push(
             CheckmarkItem {
                 label: "Start tray at login".into(),
@@ -747,7 +784,7 @@ fn single_instance(path: &std::path::Path) -> Option<std::fs::File> {
     taken.then_some(file)
 }
 
-async fn notify(body: &str) {
+async fn notify(title: &str, body: &str) {
     let send = async {
         let bus = zbus::Connection::session().await?;
         bus.call_method(
@@ -759,7 +796,7 @@ async fn notify(body: &str) {
                 "Setu",
                 0u32,
                 "video-display",
-                "Setu lives in the tray",
+                title,
                 body,
                 Vec::<&str>::new(),
                 HashMap::<&str, zbus::zvariant::Value>::new(),
@@ -807,8 +844,11 @@ async fn main() {
         .unwrap_or_else(std::env::temp_dir);
     let Some(_lock) = single_instance(&lock_dir.join("setu-tray.lock")) else {
         if show {
-            notify("It's already running: click its icon in the top bar to start or stop it.")
-                .await;
+            notify(
+                "Setu lives in the tray",
+                "It's already running: click its icon in the top bar to start or stop it.",
+            )
+            .await;
         }
         return;
     };
@@ -828,6 +868,7 @@ async fn main() {
             audio: audio_enabled(),
             offset: read_offset(),
             volume: read_volume(),
+            tether: config_dir().is_some_and(|c| tether::enabled(&c)),
             notice: None,
         };
         match tray.spawn().await {
@@ -843,8 +884,21 @@ async fn main() {
             }
         }
     };
+    if let Some(config) = config_dir() {
+        // Its own thread: adb and the question both block.
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            tether::watch(config, |problem| {
+                runtime.spawn(async move { notify("Setu", &problem).await });
+            });
+        });
+    }
     if show {
-        notify("Click its icon in the top bar, then choose Start.").await;
+        notify(
+            "Setu lives in the tray",
+            "Click its icon in the top bar, then choose Start.",
+        )
+        .await;
     }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // What the tray currently shows; D-Bus is only touched when it changes.
@@ -1064,6 +1118,7 @@ mod tests {
             audio: false,
             offset: 0,
             volume: 100,
+            tether: true,
             notice: None,
         };
         assert!(!t.running());
