@@ -150,11 +150,15 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
         let fit_ref: Option<&host::Fit> = if auto_size { Some(&fit) } else { None };
         let touch = injector.map(touch_sink);
         let r = host::serve(a.stream.clone(), source, fit_ref, touch).await;
-        cap.close().await;
-        let Err(e) = r else { return Ok(()) };
+        let Err(e) = r else {
+            cap.close().await;
+            return Ok(());
+        };
         if e.downcast_ref::<host::CaptureLost>().is_none() {
+            cap.close().await;
             return Err(e);
         }
+        cap.abandon().await;
         // The compositor's stream is stuck; a new screen-share session
         // (the remembered choice, so usually no dialog) gets a fresh one.
         if last_reopen.elapsed() > REOPEN_WINDOW {

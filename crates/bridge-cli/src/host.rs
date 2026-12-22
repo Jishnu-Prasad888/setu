@@ -333,7 +333,11 @@ async fn run_session(
             };
         })
     };
-    source.start(sink.clone())?;
+    if let Err(e) = source.start(sink.clone()) {
+        // Trying again on the same screen share would fail the same way.
+        warn!("could not start capture: {e}");
+        return Ok(End::CaptureLost);
+    }
 
     // Sound, if asked for and the app can play it. Without it the channel
     // is closed from the start, which switches the writer's branch off.

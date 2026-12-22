@@ -53,8 +53,29 @@ impl PortalCapture {
         self.touch.clone()
     }
 
+    /// [`close`](Self::close) for when a pipeline on [`fd`](Self::fd) may be
+    /// stuck. The fd is left open so its number isn't used again: pipewiresrc
+    /// finds connections by fd number, and a new screen share that got the
+    /// same one would join the stuck connection.
+    pub async fn abandon(self) {
+        let Self {
+            fd,
+            session,
+            _proxy,
+            ..
+        } = self;
+        std::mem::forget(fd);
+        session.close().await;
+    }
+
     pub async fn close(self) {
-        match self.session {
+        self.session.close().await;
+    }
+}
+
+impl Handle {
+    async fn close(self) {
+        match self {
             Handle::Cast(s) => {
                 let _ = s.close().await;
             }

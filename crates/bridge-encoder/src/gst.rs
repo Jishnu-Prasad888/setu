@@ -234,6 +234,10 @@ pub struct GstSource {
     running: Arc<AtomicBool>,
     pipeline: Option<gst::Pipeline>,
     bus_thread: Option<JoinHandle<()>>,
+    /// A pipeline had to be abandoned. pipewiresrc shares one connection (and
+    /// its lock) between all elements with the same fd, so another pipeline
+    /// on this fd would block forever in `start`.
+    jammed: bool,
 }
 
 impl GstSource {
@@ -266,6 +270,7 @@ impl GstSource {
             running: Arc::new(AtomicBool::new(false)),
             pipeline: None,
             bus_thread: None,
+            jammed: false,
         })
     }
 
@@ -288,12 +293,19 @@ impl GstSource {
             // by default (range 1-32), and this pipeline can hold 4 at once
             // (keepalive's last frame, videorate's previous frame, the leaky
             // queue, the encoder input). With none left to fill, the stream
-            // stalled for good with no error (2026-12-07); ask for 8. videorate caps a 144 Hz monitor at the stream
+            // stalled for good with no error (2026-12-07); ask for 8.
+            // always-copy: without it, keepalive deadlocks pipewiresrc (1.6.8).
+            // Its thread drops the previous frame holding the loop lock and
+            // wants the pool lock, while our encoder thread, releasing another
+            // frame, holds the pool lock and wants the loop lock (2026-12-22;
+            // happens when frames arrive faster than they are encoded).
+            // Copied frames are given back at once, on pipewiresrc's own
+            // thread. videorate caps a 144 Hz monitor at the stream
             // fps (drop only, never duplicates). videoscale letterboxes the monitor into the
             // stream size (normally identical: the virtual output's mode is
             // set to the stream size).
             Capture::PipeWire { fd, node } => format!(
-                "pipewiresrc fd={fd} path={node} always-copy=false keepalive-time=100 min-buffers=8 do-timestamp=true \
+                "pipewiresrc fd={fd} path={node} always-copy=true keepalive-time=100 min-buffers=8 do-timestamp=true \
                  ! videorate drop-only=true max-rate={fps} \
                  ! videoscale ! video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1"
             ),
@@ -315,6 +327,11 @@ impl VideoSource for GstSource {
 
     fn start(&mut self, sink: AuSink) -> Result<(), SourceError> {
         let perr = |e: &dyn std::fmt::Display| SourceError::Pipeline(e.to_string());
+        if self.jammed {
+            return Err(SourceError::Pipeline(
+                "the previous capture is stuck; a new screen share is needed".into(),
+            ));
+        }
         let desc = format!(
             "{} ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! {} \
              ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
@@ -411,9 +428,10 @@ impl VideoSource for GstSource {
         clock.set_property("clock-type", gst::ClockType::Monotonic);
         pipeline.use_clock(Some(&clock));
 
-        pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|e| perr(&e))?;
+        if let Err(e) = play(&pipeline) {
+            self.jammed |= !stop_pipeline(pipeline);
+            return Err(e);
+        }
         self.running.store(true, Ordering::SeqCst);
 
         let bus = pipeline.bus().expect("pipeline has a bus");
@@ -467,11 +485,35 @@ impl VideoSource for GstSource {
     fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(p) = self.pipeline.take() {
-            stop_pipeline(p);
+            self.jammed |= !stop_pipeline(p);
         }
         if let Some(t) = self.bus_thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// How long [`play`] waits. Capture normally starts well within a second.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Set `p` to Playing, but give up after [`START_TIMEOUT`]. pipewiresrc waits
+/// 30 s for a screen share that sends nothing (2026-12-22), and the caller
+/// can't answer the tablet or Ctrl+C meanwhile.
+fn play(p: &gst::Pipeline) -> Result<(), SourceError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = p.clone();
+    std::thread::Builder::new()
+        .name("setu-gst-start".into())
+        .spawn(move || {
+            let _ = tx.send(p.set_state(gst::State::Playing));
+        })?;
+    match rx.recv_timeout(START_TIMEOUT) {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(SourceError::Pipeline(e.to_string())),
+        Err(_) => Err(SourceError::Pipeline(format!(
+            "nothing arrived from the screen share within {} s",
+            START_TIMEOUT.as_secs()
+        ))),
     }
 }
 
@@ -481,8 +523,8 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Set `p` to Null, but give up after [`STOP_TIMEOUT`]. A jammed PipeWire
 /// stream made `set_state(Null)` block forever (2026-12-07): Ctrl+C hung,
 /// and so would a watchdog restart. An abandoned pipeline stays on its own
-/// thread until the process exits.
-fn stop_pipeline(p: gst::Pipeline) {
+/// thread until the process exits. Returns false if it was abandoned.
+fn stop_pipeline(p: gst::Pipeline) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("setu-gst-stop".into())
@@ -492,14 +534,16 @@ fn stop_pipeline(p: gst::Pipeline) {
         });
     if let Err(e) = spawned {
         warn!("could not stop the pipeline on its own thread: {e}");
-        return;
+        return false;
     }
     if rx.recv_timeout(STOP_TIMEOUT).is_err() {
         warn!(
             "capture pipeline did not stop within {} s; abandoning it",
             STOP_TIMEOUT.as_secs()
         );
+        return false;
     }
+    true
 }
 
 impl Drop for GstSource {
