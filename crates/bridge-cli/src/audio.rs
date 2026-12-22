@@ -34,7 +34,7 @@ pub const CHUNK: usize = 10 * BYTES_PER_MS;
 /// Largest adjustment, either way.
 pub const MAX_OFFSET_MS: i32 = 500;
 /// Frames waiting to be sent; newer ones are dropped beyond this.
-const BACKLOG: usize = 20;
+const BACKLOG: usize = 50;
 const SINK: &str = "setu_sync";
 
 /// Where a sound setting is kept, shared with the tray.
@@ -168,7 +168,7 @@ async fn run(tx: mpsc::Sender<Vec<u8>>) -> Result<()> {
                 "--format=s16le",
                 &format!("--rate={RATE}"),
                 "--channels=2",
-                "--latency-msec=10",
+                "--latency-msec=20",
                 "--client-name=setu",
             ],
             Stdio::piped(),
