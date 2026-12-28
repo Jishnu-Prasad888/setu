@@ -1,5 +1,6 @@
 //! `setu` — Milestone 1 host CLI.
 
+mod align;
 mod audio;
 mod cosmic;
 mod dev_client;
@@ -41,6 +42,9 @@ enum Cmd {
     Start(start::StartArgs),
     /// Stop `setu start` and remove the tablet screen; the laptop screen goes back to 0,0.
     Stop,
+    /// Place the tablet screen where the tablet really is, so the mouse crosses
+    /// over in a straight line. Run it while the tablet shows its picture.
+    Align,
     /// Line up the two sets of speakers when using `--audio`, also while
     /// running: above 0 delays the computer's, below 0 the tablet's.
     AudioSync {
@@ -179,6 +183,7 @@ async fn main() -> Result<()> {
         #[cfg(feature = "gstreamer")]
         Cmd::Start(a) => start::run(a).await,
         Cmd::Stop => start_stop(),
+        Cmd::Align => align::run(),
         Cmd::AudioSync { ms } => audio::write_offset(ms),
         Cmd::AudioVolume { percent } => audio::write_volume(percent),
         Cmd::DevClient { connect, seconds } => dev_client::run(connect, seconds).await,

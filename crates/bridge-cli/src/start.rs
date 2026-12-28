@@ -8,6 +8,7 @@
 //!     `setu stop`.
 //!  4. Remove the tablet display and restore the laptop screen to 0,0.
 
+use crate::align;
 use crate::cosmic::Output;
 use crate::status;
 use crate::vout::{self, Side};
@@ -27,9 +28,10 @@ use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(clap::Args, Debug)]
 pub struct StartArgs {
-    /// Which side of the laptop screen the tablet sits on.
-    #[arg(long, value_enum, default_value = "right")]
-    side: Side,
+    /// Which side of your screens the tablet sits on [default: where `setu
+    /// align` put it, else right]. Giving a side forgets what `align` set.
+    #[arg(long, value_enum)]
+    side: Option<Side>,
     /// Display scale of the tablet screen (1.5 = 150%).
     #[arg(long, default_value_t = 1.5)]
     scale: f64,
@@ -52,7 +54,10 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
         bail!("setu start is already running (pid {pid}). Use that one, or run `setu stop` first.");
     }
     let (w, h) = a.stream.size();
-    let side = a.side;
+    if a.side.is_some() {
+        align::forget()?;
+    }
+    let side = a.side.unwrap_or(Side::Right);
     let scale = a.scale;
     let _status = status::Guard;
     status::write_state("starting");
@@ -61,14 +66,14 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
     }
     if auto_size {
         println!(
-            "Setu: adding the tablet as a second screen, {} of your screens.",
-            side.name()
+            "Setu: adding the tablet as a second screen, {} your screens.",
+            vout::side_in_use(side).phrase()
         );
     } else {
         println!(
-            "Setu: adding the tablet as a second screen ({w}x{h} at {:.0}%), {} of your screens.",
+            "Setu: adding the tablet as a second screen ({w}x{h} at {:.0}%), {} your screens.",
             scale * 100.0,
-            side.name()
+            vout::side_in_use(side).phrase()
         );
     }
     println!("  Creating a screen needs admin rights; you may be asked for your password once.");
@@ -90,9 +95,8 @@ pub async fn run(mut a: StartArgs) -> Result<()> {
 }
 
 async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
-    let side_name = a.side.name();
     let (w, h) = a.stream.size();
-    let side = a.side;
+    let side = a.side.unwrap_or(Side::Right);
     let scale = a.scale;
     tokio::time::sleep(Duration::from_secs(2)).await;
     let want_touch = a.stream.touch();
@@ -119,7 +123,11 @@ async fn session(a: &StartArgs, virt: &Output, auto_size: bool) -> Result<()> {
     println!("     Hotspot & tethering; the Setu app has a button that opens it).");
     println!("  3. Open the Setu app. It connects by itself.");
     println!();
-    println!("Move the mouse off the {side_name} edge of your screens to reach the tablet.");
+    println!(
+        "Move the mouse off the {} edge of your screens to reach the tablet.",
+        vout::side_in_use(side).edge()
+    );
+    println!("If it doesn't cross in a straight line, run `setu align`.");
     println!("Press Ctrl+C here (or run `setu stop`) to finish and remove the tablet screen.\n");
 
     let (mut reopens, mut last_reopen) = (0u32, Instant::now());
@@ -195,7 +203,7 @@ async fn pick_screen(virt: &Output, choose_again: bool, touch: bool) -> Result<P
             );
         }
         match portal::open_monitor(reuse, touch).await {
-            Ok(cap) if is_screen(&cap, virt) => return Ok(cap),
+            Ok(cap) if is_screen(&cap, &now(virt)) => return Ok(cap),
             Ok(cap) => {
                 println!(
                     "  ✗ That is a different screen; Setu needs \"{}\".",
@@ -231,6 +239,12 @@ pub fn touch_sink(injector: TouchInjector) -> host::TouchSink {
             y: f64::from(ev.y),
         });
     })
+}
+
+/// `virt` as it is now: `setu align` or the display settings may have moved it.
+fn now(virt: &Output) -> Output {
+    let found = vout::find_virtual().ok().flatten();
+    found.unwrap_or_else(|| virt.clone())
 }
 
 fn is_screen(cap: &PortalCapture, virt: &Output) -> bool {

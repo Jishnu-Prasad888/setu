@@ -38,7 +38,7 @@ const BACKLOG: usize = 50;
 const SINK: &str = "setu_sync";
 
 /// Where a sound setting is kept, shared with the tray.
-fn setting_file(name: &str) -> Option<PathBuf> {
+pub fn setting_file(name: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

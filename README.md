@@ -47,11 +47,30 @@ setu stop      # remove it again (Ctrl+C in the `setu start` terminal does the s
 ```
 
 `setu start` walks you through it:
-1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your screens; use `--side left` for the other side. The screen is 1920×1080 at 150% scale; `--size WxH` and `--scale` change that, and `--fit` instead switches to the mode that best matches each connecting device's shape and resolution (up to about 1920×1200 for smooth 60 fps).
+1. It creates the tablet screen (asks for your password once: adding a screen needs admin rights) and places it to the right of your screens; use `--side left`, `above` or `below` for another side, or [line it up](#line-up-the-screens) with where the tablet really is. The screen is 1920×1080 at 150% scale; `--size WxH` and `--scale` change that, and `--fit` instead switches to the mode that best matches each connecting device's shape and resolution (up to about 1920×1200 for smooth 60 fps).
 2. It asks you to pick **Virtual-1** in COSMIC's screen-share window. The choice is remembered, and picking a different screen asks again.
 3. It tells you what to do on the tablet: connect the USB cable, turn on USB tethering, open the Setu app. The computer finds the device on the USB link and connects to it, with no address to type. This works whether or not the device is also on Wi-Fi.
 
 `setu stop` (or Ctrl+C) removes the tablet screen and puts your laptop screen back at 0,0, without asking for the password again. If `setu` is killed or crashes, the tablet screen is removed anyway. Nothing is installed or changed permanently; a reboot also removes the tablet screen.
+
+## Line up the screens
+
+If the mouse jumps up or down when it crosses to the tablet, tell Setu where the tablet really is. While the tablet shows its picture, choose **Line up screens…** in the tray, or run:
+
+```sh
+setu align
+```
+
+One green line runs over both screens and follows the mouse on either of them. If its two halves don't meet:
+
+1. Hold the mouse button and move until they do. Only the line on the screen under the mouse moves. You can also drag the line on the tablet with a finger.
+2. Let go. The line now carries straight over; move the mouse to the tablet and back to see it.
+
+If the tablet is on another side, press that arrow key first. Press Enter when done.
+
+`setu start` puts the tablet there from now on, and `setu start --side right` goes back to the plain placement. The window needs `python3-gi` and GTK 3.
+
+The crossing is exact at the line. Away from it, it drifts if things look bigger on one screen than on the other; `setu start --scale` changes the size on the tablet.
 
 ## Sound on the tablet
 

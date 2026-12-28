@@ -148,7 +148,8 @@ pub fn set_mode(o: &Output, w: u32, h: u32, scale: f64, x: i32, y: i32) -> Resul
 }
 
 pub fn set_position(name: &str, x: i32, y: i32) -> Result<()> {
-    run(&["position", name, &x.to_string(), &y.to_string()])
+    // `--`: positions left of or above 0,0 are not options.
+    run(&["position", name, "--", &x.to_string(), &y.to_string()])
 }
 
 #[cfg(test)]

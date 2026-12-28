@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(feature = "gstreamer"), allow(dead_code))]
 
+use crate::align::{self, Placement};
 use crate::cosmic::{self, Output};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, IsTerminal, Write};
@@ -22,6 +23,8 @@ const DEVICE: &str = "/sys/kernel/config/vkms/setu0";
 pub enum Side {
     Right,
     Left,
+    Above,
+    Below,
 }
 
 impl Side {
@@ -29,6 +32,34 @@ impl Side {
         match self {
             Side::Right => "right",
             Side::Left => "left",
+            Side::Above => "above",
+            Side::Below => "below",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Side::Right, Side::Left, Side::Above, Side::Below]
+            .into_iter()
+            .find(|s| s.name() == name)
+    }
+
+    /// As in "the tablet is ... your screens".
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Side::Right => "to the right of",
+            Side::Left => "to the left of",
+            Side::Above => "above",
+            Side::Below => "below",
+        }
+    }
+
+    /// The screen edge the mouse leaves over to reach the tablet.
+    pub fn edge(self) -> &'static str {
+        match self {
+            Side::Right => "right",
+            Side::Left => "left",
+            Side::Above => "top",
+            Side::Below => "bottom",
         }
     }
 }
@@ -134,7 +165,7 @@ impl Hold {
     }
 }
 
-fn find_virtual() -> Result<Option<Output>> {
+pub fn find_virtual() -> Result<Option<Output>> {
     Ok(cosmic::list()?.into_iter().find(Output::is_virtual))
 }
 
@@ -152,7 +183,7 @@ fn wait_for_virtual(timeout: Duration) -> Result<Option<Output>> {
 }
 
 /// Physical (non-virtual) enabled outputs.
-fn physical() -> Result<Vec<Output>> {
+pub fn physical() -> Result<Vec<Output>> {
     Ok(cosmic::list()?
         .into_iter()
         .filter(|o| o.enabled && !o.is_virtual())
@@ -187,27 +218,56 @@ pub fn bring_up(w: u32, h: u32, scale: f64, side: Side) -> Result<(Hold, Output)
     Ok((hold, virt))
 }
 
-/// Set the virtual display to `w`x`h` at `scale` and place it at the right
-/// edge of the rightmost screen (or left of the leftmost one), top-aligned
-/// with it.
+/// The remembered placement (`setu align`), if its screen is connected.
+fn remembered(screens: &[Output]) -> Option<(Placement, &Output)> {
+    let p = align::load()?;
+    let screen = screens.iter().find(|o| o.name == p.screen)?;
+    Some((p, screen))
+}
+
+/// The side the tablet goes on: the remembered one, else `side`.
+pub fn side_in_use(side: Side) -> Side {
+    physical()
+        .ok()
+        .and_then(|s| remembered(&s).map(|(p, _)| p.side))
+        .unwrap_or(side)
+}
+
+/// Set the virtual display to `w`x`h` at `scale` and place it where `setu
+/// align` put it, else beside the outermost screen on `side`, lined up with
+/// that screen's top or left edge.
 pub fn apply(virt: &Output, w: u32, h: u32, scale: f64, side: Side) -> Result<()> {
     let screens = physical()?;
-    let logical_w = (f64::from(w) / scale).round() as i32;
-    let edge = |o: &Output| o.x + o.logical_size().map_or(0, |s| s.0);
-    let (x, y) = match side {
-        Side::Right => screens
-            .iter()
-            .max_by_key(|o| edge(o))
-            .map_or((0, 0), |o| (edge(o), o.y)),
-        Side::Left => screens
-            .iter()
-            .min_by_key(|o| o.x)
-            .map_or((0, 0), |o| (o.x - logical_w, o.y)),
-    };
+    let logical = |v: u32| (f64::from(v) / scale).round() as i32;
+    let size = (logical(w), logical(h));
+    let (x, y) = remembered(&screens)
+        .and_then(|(p, screen)| p.position(screen, size))
+        // Another screen may have been connected there since.
+        .filter(|&pos| align::covered(&screens, pos, size).is_none())
+        .unwrap_or_else(|| beside(&screens, size, side));
     cosmic::set_mode(virt, w, h, scale, x, y)?;
     // Let the compositor (and the PipeWire stream) pick up the new mode.
     std::thread::sleep(Duration::from_millis(500));
     Ok(())
+}
+
+/// Beside the outermost screen on `side`, lined up with its top or left edge.
+fn beside(screens: &[Output], (tw, th): (i32, i32), side: Side) -> (i32, i32) {
+    let right = |o: &Output| o.x + o.logical_size().map_or(0, |s| s.0);
+    let bottom = |o: &Output| o.y + o.logical_size().map_or(0, |s| s.1);
+    let at = match side {
+        Side::Right => screens
+            .iter()
+            .max_by_key(|o| right(o))
+            .map(|o| (right(o), o.y)),
+        Side::Left => screens.iter().min_by_key(|o| o.x).map(|o| (o.x - tw, o.y)),
+        Side::Above => screens.iter().min_by_key(|o| o.y).map(|o| (o.x, o.y - th)),
+        Side::Below => screens
+            .iter()
+            .max_by_key(|o| bottom(o))
+            .map(|o| (o.x, bottom(o))),
+    };
+    at.unwrap_or((0, 0))
 }
 
 /// Pixel budget when fitting automatically (about 1920x1200): sharp on

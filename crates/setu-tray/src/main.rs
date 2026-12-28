@@ -37,6 +37,9 @@ const CLICKED_STOP: u8 = 2;
 static VOLUME_PID: AtomicU32 = AtomicU32::new(0);
 const VOLUME_WINDOW: &str = include_str!("volume.py");
 
+/// Pid of `setu align`, so that only one is opened.
+static ALIGN_PID: AtomicU32 = AtomicU32::new(0);
+
 /// Sound sync choices in ms: above 0 delays the computer's speakers, below 0
 /// the tablet (see `setu audio-sync`).
 const OFFSETS: [i32; 11] = [-250, -200, -150, -100, -50, 0, 50, 100, 150, 200, 250];
@@ -182,6 +185,17 @@ impl Tray for SetuTray {
                 label: "Stats".into(),
                 icon_name: "utilities-system-monitor-symbolic".into(),
                 submenu: stats_items(&self.state),
+                ..Default::default()
+            }
+            .into(),
+        );
+        m.push(
+            StandardItem {
+                label: "Line up screens…".into(),
+                icon_name: "video-display-symbolic".into(),
+                // The tablet has to show its line.
+                enabled: matches!(self.state, State::Streaming(_)),
+                activate: Box::new(|t: &mut Self| t.notice = open_align().err()),
                 ..Default::default()
             }
             .into(),
@@ -399,6 +413,14 @@ fn setu_binary() -> PathBuf {
 fn launch(args: &[&str]) -> Result<u32, String> {
     spawn(Command::new(setu_binary()).args(args))
         .map_err(|e| format!("could not run setu {}: {e}", args.join(" ")))
+}
+
+/// Where the tablet is, relative to the other screens (`setu align`).
+fn open_align() -> Result<(), String> {
+    if !pid_alive(u64::from(ALIGN_PID.load(Ordering::SeqCst))) {
+        ALIGN_PID.store(launch(&["align"])?, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 /// The slider window; setu follows what it writes while playing.
